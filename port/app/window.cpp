@@ -69,7 +69,9 @@ struct AutoClock {
         slow = speed > 0.0 && speed < 0.95 ? slow + 1 : 0;
         if (slow >= 3 && applied > least) {
             slow = 0;
-            next = std::max(least, applied - 20);
+            // a small step: the PC's limit is near where it slowed, and 20 fell far below it
+            // (fighting at 170% with a quarter of the time to spare, then climbing back)
+            next = std::max(least, applied - 10);
             ceiling = next;           // where it held: don't climb past it for a while
             hold_until = now + 4000;
             ceiling_until = now + 15000;
