@@ -1738,7 +1738,7 @@ index c1dbbd0..f0a0274 100644
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
 diff --git a/src/core/memory.h b/src/core/memory.h
-index d490734..a06df23 100644
+index d490734..8291da5 100644
 --- a/src/core/memory.h
 +++ b/src/core/memory.h
 @@ -74,6 +74,9 @@ struct PageTable {
@@ -1792,7 +1792,7 @@ index d490734..a06df23 100644
  class MemorySystem {
  public:
      explicit MemorySystem(Core::System& system);
-@@ -705,6 +728,20 @@ public:
+@@ -705,6 +728,24 @@ public:
  
      void UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
  
@@ -1809,6 +1809,10 @@ index d490734..a06df23 100644
 +    /// MH4U port: told when the GPU's cache loads physical memory [start, start+size) into a
 +    /// surface (the CPU's writes there must be heard of again from then on).
 +    inline static GpuWriteCallback on_gpu_read = nullptr;
++    /// MH4U port: told before the GPU works (a command, a register written, a screen shown), so
++    /// that the port's fastmem tells the cache of the CPU's writes it watched by comparison.
++    using GpuWorkCallback = void (*)();
++    inline static GpuWorkCallback on_gpu_work = nullptr;
 +
  private:
      template <typename T>
@@ -1906,10 +1910,48 @@ index f289430..8cd6c51 100644
      }
      return it->second.get();
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index 87b7707..2d2f6a2 100644
+index 87b7707..fffa274 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -494,7 +494,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+@@ -7,6 +7,7 @@
+ #include "common/microprofile.h"
+ #include "core/core.h"
+ #include "core/core_timing.h"
++#include "core/memory.h"
+ #include "core/hle/service/gsp/gsp_gpu.h"
+ #include "core/hle/service/plgldr/plgldr.h"
+ #include "core/loader/loader.h"
+@@ -143,6 +144,9 @@ void GPU::ClearAll(bool flush) {
+ }
+ 
+ void GPU::Execute(const Service::GSP::Command& command) {
++    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
++        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
++    }
+     using Service::GSP::CommandId;
+     auto& regs = impl->pica.regs;
+ 
+@@ -314,6 +318,9 @@ u32 GPU::ReadReg(VAddr addr) {
+ }
+ 
+ void GPU::WriteReg(VAddr addr, u32 data) {
++    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
++        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
++    }
+     switch (addr & 0xFFFFF000) {
+     case VADDR_LCD: {
+         const u32 offset = addr - VADDR_LCD;
+@@ -486,6 +493,9 @@ void GPU::MemoryTransfer() {
+ }
+ 
+ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
++    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
++        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
++    }
+     // Signal to GSP that GPU interrupt has occurred
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
+     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
+@@ -494,7 +504,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
      impl->renderer->SwapBuffers();
  
      // Reschedule recurrent event

@@ -95,6 +95,10 @@ void PerfReport(PerfClock::time_point now, float seconds) {
                  "protection changes; most: {}",
                  fm.faults, fm.cached, fm.cached_reads, fm.cached_writes, fm.other_memory, fm.unmapped,
                  fm.maps, fm.unmaps, fm.protects, fm.hot);
+        LOG_INFO(Core_ARM11,
+                 "perf: fastmem: {} cached pages the CPU writes watched by comparison (at most {}): "
+                 "{} changes found, {} bytes invalidated",
+                 fm.tracked, fm.tracked_peak, fm.tracked_runs, fm.tracked_bytes);
     }
     (void)seconds;
     perf = PerfWindow{};

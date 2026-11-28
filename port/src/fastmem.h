@@ -57,6 +57,8 @@ struct Stats {
     u64 unmapped = 0;        ///< to unmapped addresses (as Azahar, reads 0 and writes nothing)
     u64 maps = 0, unmaps = 0;  ///< pages put in or taken out of the block
     u64 protects = 0;          ///< protection changes of pages in the block
+    u64 tracked = 0, tracked_peak = 0;     ///< cached pages the CPU writes, watched by comparison
+    u64 tracked_runs = 0, tracked_bytes = 0;  ///< the changes found there, invalidated
     std::string hot;           ///< the pages that faulted most: address, reads, writes (page type)
 };
 Stats TakeStats();

@@ -18,6 +18,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 #endif
@@ -89,8 +90,10 @@ constexpr std::size_t WINDOW = 128;                // bytes an instruction can r
 //   RW: an ordinary page;
 //   RO: a page the GPU's cache watches (Azahar's RasterizerCachedMemory) whose memory is up to
 //       date: the game reads it directly; a write faults, so the cache hears of it first: the
-//       whole page is invalidated in the cache, and the page is the CPU's (RW, g_cpu_owned)
-//       until the cache next loads memory there (OnGpuRead);
+//       page becomes the CPU's (RW, g_cpu_owned) with a copy of what it held (Tracked), and
+//       before the GPU next works only the bytes that changed are invalidated in the cache
+//       (OnGpuWork); without room for a copy, the whole page is invalidated and the page is
+//       the CPU's until the cache next loads memory there (OnGpuRead);
 //   NA: such a page the GPU has drawn on since it was last flushed (OnGpuWrite): any access
 //       faults, and flushes it first.
 // Moving between them is one VirtualProtect; the view stays.
@@ -116,6 +119,7 @@ std::recursive_mutex g_mutex;
 PVOID g_handler = nullptr;
 
 std::atomic<u64> s_cached_reads{0}, s_cached_writes{0}, s_protects{0};
+std::atomic<u64> s_tracked_runs{0}, s_tracked_bytes{0}, s_tracked_peak{0};
 std::map<u32, std::array<u32, 2>> g_hot;  // trace: faults per guest page this window (reads, writes)
 
 DWORD WinProtect(u8 prot) {
@@ -289,6 +293,153 @@ void ForPhysicalPages(PAddr start, u32 size, Fn&& fn) {
     }
 }
 
+// ── cached pages the CPU writes, watched by comparison ──────────────────────────────────
+// The game writes a few cached pages every frame (data that shares a page with a texture). Each
+// write used to invalidate the whole page: every surface on it was dropped and built again, and a
+// texture pack's replacement uploaded again (a new image, megabytes copied) every frame. Instead
+// such a page stays the CPU's with a copy of what it held, and before the GPU next works
+// (OnGpuWork) only the bytes that changed are invalidated, as Azahar's own writes would have.
+struct Tracked {
+    u32 section_page = 0;
+    std::array<u32, 2> pages{NO_PAGE, NO_PAGE};  // the guest pages the CPU wrote it through
+    u32 idle = 0;                                // GPU works in a row it didn't change
+    std::unique_ptr<u8[]> copy;
+};
+constexpr std::size_t MAX_TRACKED = 256;
+constexpr u32 IDLE_UNTRACK = 240;  // unchanged this long: read only again, the copy let go
+constexpr u32 GRAIN = 16;          // bytes compared at a time
+std::vector<Tracked> g_tracked;
+std::vector<std::unique_ptr<u8[]>> g_spare_copies;
+std::vector<u16> g_tracked_index;  // per section page: 1 + its index in g_tracked, 0: none
+std::atomic<std::size_t> g_tracked_count{0};
+
+u8* SectionHost(u32 section_page) {
+    return g_view + std::size_t{section_page} * PAGE;
+}
+
+Tracked* FindTracked(u32 section_page) {
+    if (section_page >= g_tracked_index.size() || !g_tracked_index[section_page]) {
+        return nullptr;
+    }
+    return &g_tracked[g_tracked_index[section_page] - 1];
+}
+
+/// Invalidates in the cache what changed on `t`'s page since its copy, and brings the copy up to
+/// date; whether anything had.
+bool DiffTracked(Tracked& t) {
+    const u8* now = SectionHost(t.section_page);
+    u8* copy = t.copy.get();
+    const u32 page = t.pages[0] != NO_PAGE ? t.pages[0] : t.pages[1];
+    bool changed = false;
+    u32 run = PAGE;  // where the run of changed bytes started (PAGE: none)
+    for (u32 off = 0; off <= PAGE; off += GRAIN) {
+        if (off < PAGE && std::memcmp(now + off, copy + off, GRAIN) != 0) {
+            if (run == PAGE) {
+                run = off;
+            }
+            continue;
+        }
+        if (run != PAGE) {
+            const u32 length = off - run;
+            std::memcpy(copy + run, now + run, length);
+            if (page != NO_PAGE) {
+                g_memory->RasterizerFlushVirtualRegion((page << 12) + run, length,
+                                                       Memory::FlushMode::Invalidate);
+            }
+            s_tracked_runs.fetch_add(1, std::memory_order_relaxed);
+            s_tracked_bytes.fetch_add(length, std::memory_order_relaxed);
+            run = PAGE;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void Apply(u32 page, const u8* pointer);
+
+/// Stops watching g_tracked[i] (just compared): its pages are read only again where cached.
+void Untrack(std::size_t i) {
+    Tracked t = std::move(g_tracked[i]);
+    g_tracked_index[t.section_page] = 0;
+    if (i + 1 != g_tracked.size()) {
+        g_tracked[i] = std::move(g_tracked.back());
+        g_tracked_index[g_tracked[i].section_page] = static_cast<u16>(i + 1);
+    }
+    g_tracked.pop_back();
+    g_tracked_count.store(g_tracked.size(), std::memory_order_relaxed);
+    g_spare_copies.push_back(std::move(t.copy));
+    for (const u32 page : t.pages) {
+        if (page != NO_PAGE && g_cpu_owned[page] == 1) {
+            g_cpu_owned[page] = 0;
+            Apply(page, g_table->GetPointerArray()[page]);
+        }
+    }
+}
+
+/// The CPU is about to write cached guest page `page` (a view, not yet invalidated whole): from
+/// now on it's watched by comparison; false when there's no room (the old way, then).
+bool Track(u32 page) {
+    const u32 section_page = g_offset[page];
+    if (Tracked* t = FindTracked(section_page)) {
+        DiffTracked(*t);  // through the other alias, or read only again since: catch up first
+        t->idle = 0;
+        if (t->pages[0] != page && t->pages[1] != page) {
+            t->pages[t->pages[0] == NO_PAGE ? 0 : 1] = page;
+        }
+        return true;
+    }
+    if (g_tracked.size() >= MAX_TRACKED || section_page >= g_tracked_index.size()) {
+        return false;
+    }
+    Tracked t;
+    t.section_page = section_page;
+    t.pages[0] = page;
+    if (!g_spare_copies.empty()) {
+        t.copy = std::move(g_spare_copies.back());
+        g_spare_copies.pop_back();
+    } else {
+        t.copy = std::make_unique<u8[]>(PAGE);
+    }
+    std::memcpy(t.copy.get(), SectionHost(section_page), PAGE);
+    g_tracked.push_back(std::move(t));
+    g_tracked_index[section_page] = static_cast<u16>(g_tracked.size());
+    g_tracked_count.store(g_tracked.size(), std::memory_order_relaxed);
+    u64 peak = s_tracked_peak.load(std::memory_order_relaxed);
+    if (g_tracked.size() > peak) {
+        s_tracked_peak.store(g_tracked.size(), std::memory_order_relaxed);
+    }
+    return true;
+}
+
+/// The GPU is about to work (a command, a register, a screen): it hears of the CPU's writes to
+/// the watched pages first.
+void OnGpuWork() {
+    if (g_tracked_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_mutex};
+    if (!g_table || !g_memory) {
+        return;
+    }
+    for (std::size_t i = 0; i < g_tracked.size();) {
+        Tracked& t = g_tracked[i];
+        if (DiffTracked(t)) {
+            t.idle = 0;
+        } else if (++t.idle >= IDLE_UNTRACK) {
+            Untrack(i);
+            continue;
+        }
+        ++i;
+    }
+}
+
+void ClearTracked() {
+    g_tracked.clear();
+    g_spare_copies.clear();
+    std::fill(g_tracked_index.begin(), g_tracked_index.end(), u16{0});
+    g_tracked_count.store(0, std::memory_order_relaxed);
+}
+
 /// The GPU drew on physical memory [start, start+size): the cached pages showing it fault again,
 /// so that an access flushes the drawing to memory first, as Azahar's slow path would.
 u64 g_clean_generation = 0;  // counts dirty marks cleared (a flush), for OnGpuWrite's shortcut
@@ -331,7 +482,7 @@ void OnGpuRead(PAddr start, u32 size) {
     std::scoped_lock lock{g_mutex};
     ForPhysicalPages(start, size, [](u32, const std::array<u32, 2>& pages) {
         for (const u32 page : pages) {
-            if (page != NO_PAGE && g_cpu_owned[page] == 1) {
+            if (page != NO_PAGE && g_cpu_owned[page] == 1 && !FindTracked(g_offset[page])) {
                 g_cpu_owned[page] = 0;
                 Apply(page, g_table->GetPointerArray()[page]);
             }
@@ -405,6 +556,10 @@ Action CachedViewFault(u32 page, u64 offset, bool write) {
     const VAddr base = page << 12;
     if (g_prot[page] == NA) {
         g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Flush);
+        if (Tracked* t = FindTracked(g_offset[page])) {
+            // memory has what the GPU drew now, not a write of the CPU's
+            std::memcpy(t->copy.get(), SectionHost(t->section_page), PAGE);
+        }
         g_dirty[g_offset[page]] = 0;
         ++g_clean_generation;
         Apply(page, g_table->GetPointerArray()[page]);
@@ -432,9 +587,11 @@ Action CachedViewFault(u32 page, u64 offset, bool write) {
     if (Writable(page)) {
         return Action::Retry; // the cache let go of the page
     }
-    // still watched (other surfaces there): the whole page invalidated, and the CPU's to write
-    // until the cache loads it again (OnGpuRead)
-    g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Invalidate);
+    // still watched (other surfaces there): the CPU's to write, watched by comparison (Track);
+    // without room for that, the whole page invalidated until the cache loads it again (OnGpuRead)
+    if (g_state[page] != VIEW || g_prot[page] == NA || !Track(page)) {
+        g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Invalidate);
+    }
     if (g_state[page] == VIEW && g_prot[page] != NA) {
         g_cpu_owned[page] = 1;
         Apply(page, g_table->GetPointerArray()[page]);
@@ -699,6 +856,7 @@ void ReleaseRam(u8* block, std::size_t) {
     if (block != g_view) {
         return;
     }
+    ClearTracked();
     if (g_arena) {
         UnmapAll();
     }
@@ -732,6 +890,7 @@ bool Enable(std::string& error) {
     Memory::PageTable::Pointers::on_change = OnPageChange;
     Memory::MemorySystem::on_gpu_write = OnGpuWrite;
     Memory::MemorySystem::on_gpu_read = OnGpuRead;
+    Memory::MemorySystem::on_gpu_work = OnGpuWork;
     Memory::SetRamAllocator({AllocateRam, ReleaseRam});
     g_enabled = true;
     return true;
@@ -776,6 +935,8 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
         g_cpu_owned.assign(GUEST_PAGES, 0);
         g_mirror_page.fill(NO_PAGE);
         g_dirty.assign(Memory::RAM_BLOCK_SIZE / PAGE, 0);
+        g_tracked_index.assign(Memory::RAM_BLOCK_SIZE / PAGE, 0);
+        ClearTracked();
         g_offset.assign(GUEST_PAGES, NO_PAGE);
         g_holes.clear();
         g_holes.emplace(0, ARENA_PAGES);
@@ -795,6 +956,7 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
             return g_arena;
         }
         if (g_table) {
+            ClearTracked();
             UnmapAll();
             LOG_INFO(Core_ARM11, "fastmem: following a new process's page table");
         }
@@ -815,7 +977,11 @@ Stats TakeStats() {
     s.maps = s_maps.exchange(0);
     s.unmaps = s_unmaps.exchange(0);
     s.protects = s_protects.exchange(0);
+    s.tracked_runs = s_tracked_runs.exchange(0);
+    s.tracked_bytes = s_tracked_bytes.exchange(0);
+    s.tracked_peak = s_tracked_peak.exchange(0);
     std::scoped_lock lock{g_mutex};
+    s.tracked = g_tracked.size();
     std::vector<std::pair<u32, std::array<u32, 2>>> hot(g_hot.begin(), g_hot.end());
     g_hot.clear();
     std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) {
