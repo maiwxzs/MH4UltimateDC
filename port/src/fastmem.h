@@ -44,6 +44,10 @@ bool Enabled();
 /// table at a time: binding another one remaps it.
 u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& memory);
 
+/// Once a game frame: brings the copies of pages backed outside the RAM up to date, and lets the
+/// cache watch pages the CPU had to itself again now and then.
+void OnFrame();
+
 /// Counts since the last call, for trace_perf.
 struct Stats {
     u64 faults = 0;          ///< accesses the fault handler did (by kind below)

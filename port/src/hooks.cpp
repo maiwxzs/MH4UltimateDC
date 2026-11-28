@@ -1,4 +1,6 @@
 #include "hooks.h"
+
+#include "fastmem.h"
 #include "netsync.h"
 
 #include <algorithm>
@@ -436,6 +438,7 @@ void UpdateQuestOverlay(RCtx* ctx);
 void TraceFilters();
 
 void Frame(RCtx* ctx, RFunc original) {
+    Fastmem::OnFrame();
     if (relayout_for_overlay) {
         // The renderer works the screen layout out when the window changes. Android does that
         // as the surface appears, before the game starts and Install() reads the touch
