@@ -1738,7 +1738,7 @@ index c1dbbd0..f0a0274 100644
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
 diff --git a/src/core/memory.h b/src/core/memory.h
-index d490734..f2a4865 100644
+index d490734..a06df23 100644
 --- a/src/core/memory.h
 +++ b/src/core/memory.h
 @@ -74,6 +74,9 @@ struct PageTable {
@@ -1792,7 +1792,7 @@ index d490734..f2a4865 100644
  class MemorySystem {
  public:
      explicit MemorySystem(Core::System& system);
-@@ -705,6 +728,24 @@ public:
+@@ -705,6 +728,20 @@ public:
  
      void UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
  
@@ -1809,10 +1809,6 @@ index d490734..f2a4865 100644
 +    /// MH4U port: told when the GPU's cache loads physical memory [start, start+size) into a
 +    /// surface (the CPU's writes there must be heard of again from then on).
 +    inline static GpuWriteCallback on_gpu_read = nullptr;
-+    /// MH4U port: told before the GPU takes a command (a GSP command, a register write, a VBlank's
-+    /// swap), so memory the CPU wrote without being heard can be invalidated in its cache first.
-+    using GpuWorkCallback = void (*)();
-+    inline static GpuWorkCallback on_gpu_work = nullptr;
 +
  private:
      template <typename T>
@@ -1895,48 +1891,10 @@ index a30ab0a..08b51ed 100644
          LOG_INFO(Network, "User {} is a moderator", std::string(room_information.host_username));
      }
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
-index 87b7707..fffa274 100644
+index 87b7707..2d2f6a2 100644
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -7,6 +7,7 @@
- #include "common/microprofile.h"
- #include "core/core.h"
- #include "core/core_timing.h"
-+#include "core/memory.h"
- #include "core/hle/service/gsp/gsp_gpu.h"
- #include "core/hle/service/plgldr/plgldr.h"
- #include "core/loader/loader.h"
-@@ -143,6 +144,9 @@ void GPU::ClearAll(bool flush) {
- }
- 
- void GPU::Execute(const Service::GSP::Command& command) {
-+    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
-+        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
-+    }
-     using Service::GSP::CommandId;
-     auto& regs = impl->pica.regs;
- 
-@@ -314,6 +318,9 @@ u32 GPU::ReadReg(VAddr addr) {
- }
- 
- void GPU::WriteReg(VAddr addr, u32 data) {
-+    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
-+        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
-+    }
-     switch (addr & 0xFFFFF000) {
-     case VADDR_LCD: {
-         const u32 offset = addr - VADDR_LCD;
-@@ -486,6 +493,9 @@ void GPU::MemoryTransfer() {
- }
- 
- void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
-+    if (Memory::MemorySystem::on_gpu_work) [[unlikely]] {
-+        Memory::MemorySystem::on_gpu_work(); // MH4U port: fastmem
-+    }
-     // Signal to GSP that GPU interrupt has occurred
-     impl->signal_interrupt(Service::GSP::InterruptId::PDC0, 0);
-     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
-@@ -494,7 +504,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
+@@ -494,7 +494,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
      impl->renderer->SwapBuffers();
  
      // Reschedule recurrent event
@@ -2312,21 +2270,6 @@ index 0000000..cf5c933
 +void SetPresentOverlay(PresentOverlay overlay);
 +
 +} // namespace Vulkan
-diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-index 4fa912c..1221df2 100644
---- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-+++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -144,7 +144,9 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
- RasterizerVulkan::~RasterizerVulkan() = default;
- 
- void RasterizerVulkan::TickFrame() {
--    scheduler.WaitWorker();
-+    // MH4U port: no WaitWorker here. It stalled the emulation thread every frame until the
-+    // worker had recorded the whole frame; the cache's garbage collection only frees what the
-+    // GPU has finished with (KnownGpuTick), which work still queued for the worker is not.
-     res_cache.TickFrame();
- }
- 
 diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
 index c502a7b..0ce8f80 100644
 --- a/src/video_core/renderer_vulkan/vk_swapchain.cpp

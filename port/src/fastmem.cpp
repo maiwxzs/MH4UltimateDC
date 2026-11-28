@@ -79,9 +79,7 @@ constexpr u32 SCRATCH_PAGES = 4;                   // pages one instruction can 
 constexpr u32 MIRROR_PAGES = 4;                    // copies of pages backed outside the RAM
 constexpr std::size_t SECTION_SIZE = Memory::RAM_BLOCK_SIZE + (SCRATCH_PAGES + MIRROR_PAGES) * PAGE;
 constexpr u32 MIRROR_OFFSET = 0xFFFFFF00u;         // g_offset of a mirror: this + its slot
-constexpr u32 STICKY_CYCLES = 8;                   // write faults on a page in one frame that
-                                                   // make it stay the CPU's (see OnGpuWork)
-constexpr u32 STICKY_FRAMES = 60;                  // how long before it is watched again
+
 constexpr std::size_t WINDOW = 128;                // bytes an instruction can reach from where it
                                                    // faulted (the widest copy is 32 words)
 
@@ -108,10 +106,7 @@ std::vector<u8> g_prot;       // per guest page: its protection while VIEW
 std::vector<u32> g_offset;    // per guest page: its section page while VIEW
 std::vector<u8> g_dirty;      // per section page: the GPU drew there since it was last flushed
 std::vector<u8> g_cpu_owned;  // per guest page: a cached page invalidated for the CPU's writes
-                              // (1: until the cache loads it, 2: sticky, until STICKY_FRAMES)
-std::vector<u32> g_sticky;    // the sticky pages
-std::map<u32, u32> g_cycles;  // write faults per cached page this frame
-u32 g_frames = 0;
+                              // until the cache loads it again
 std::array<u32, MIRROR_PAGES> g_mirror_page{};    // guest page a mirror shows, NO_PAGE: free
 std::array<const u8*, MIRROR_PAGES> g_mirror_src{};
 std::map<u32, u32> g_holes;   // the arena's placeholders: first page -> end page
@@ -358,28 +353,6 @@ void OnPageChange(const Memory::PageTable::Pointers* pointers, std::size_t idx, 
     }
 }
 
-/// The GPU is about to take a command: the sticky pages, which the CPU writes without being heard,
-/// are invalidated in its cache, so it loads what the CPU wrote there before using it.
-std::atomic<bool> g_have_sticky{false};
-
-void OnGpuWork() {
-    if (!g_have_sticky.load(std::memory_order_relaxed)) {
-        return;
-    }
-    std::scoped_lock lock{g_mutex};
-    std::vector<u32> pages;
-    pages.swap(g_sticky);
-    for (const u32 page : pages) {
-        if (g_cpu_owned[page] == 2) {
-            g_memory->RasterizerFlushVirtualRegion(page << 12, PAGE, Memory::FlushMode::Invalidate);
-        }
-        if (g_cpu_owned[page] == 2) { // still (the invalidation can let go of the page)
-            g_sticky.push_back(page);
-        }
-    }
-    g_have_sticky.store(!g_sticky.empty(), std::memory_order_relaxed);
-}
-
 // ── the fault handler ─────────────────────────────────────────────────────────────────
 
 enum class Kind : u8 { Cached, OtherMemory, Api, Unmapped, Reprotect };
@@ -450,13 +423,6 @@ Action CachedViewFault(u32 page, u64 offset, bool write) {
     g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Invalidate);
     if (g_state[page] == VIEW && g_prot[page] != NA) {
         g_cpu_owned[page] = 1;
-        if (++g_cycles[page] >= STICKY_CYCLES) {
-            // written between the GPU's uses over and over: the CPU's for a while, and the GPU
-            // reloads it before each command instead (OnGpuWork)
-            g_cpu_owned[page] = 2;
-            g_sticky.push_back(page);
-            g_have_sticky.store(true, std::memory_order_relaxed);
-        }
         Apply(page, g_table->GetPointerArray()[page]);
     }
     if (Writable(page)) {
@@ -750,7 +716,6 @@ bool Enable(std::string& error) {
     Memory::PageTable::Pointers::on_change = OnPageChange;
     Memory::MemorySystem::on_gpu_write = OnGpuWrite;
     Memory::MemorySystem::on_gpu_read = OnGpuRead;
-    Memory::MemorySystem::on_gpu_work = OnGpuWork;
     Memory::SetRamAllocator({AllocateRam, ReleaseRam});
     g_enabled = true;
     return true;
@@ -773,20 +738,6 @@ void OnFrame() {
     for (u32 i = 0; i < MIRROR_PAGES; ++i) {
         if (g_mirror_page[i] != NO_PAGE) {
             std::memcpy(ScratchHost(SCRATCH_PAGES + i), g_mirror_src[i], PAGE);
-        }
-    }
-    g_cycles.clear();
-    if (++g_frames % STICKY_FRAMES == 0 && !g_sticky.empty()) {
-        // watched again: the pages still written that much turn sticky again within a frame
-        std::vector<u32> pages;
-        pages.swap(g_sticky);
-        g_have_sticky.store(false, std::memory_order_relaxed);
-        for (const u32 page : pages) {
-            if (g_cpu_owned[page] == 2) {
-                g_memory->RasterizerFlushVirtualRegion(page << 12, PAGE, Memory::FlushMode::Invalidate);
-                g_cpu_owned[page] = 0;
-                Apply(page, g_table->GetPointerArray()[page]);
-            }
         }
     }
 }
