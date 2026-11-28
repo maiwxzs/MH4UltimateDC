@@ -48,9 +48,13 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
 struct Stats {
     u64 faults = 0;          ///< accesses the fault handler did (by kind below)
     u64 cached = 0;          ///< to pages watched by the GPU's cache
+    u64 cached_reads = 0, cached_writes = 0;  ///< of those, to pages in the block: reads after
+                                              ///< the GPU drew, writes
     u64 other_memory = 0;    ///< to memory outside the RAM (shared page, config memory, ...)
     u64 unmapped = 0;        ///< to unmapped addresses (as Azahar, reads 0 and writes nothing)
     u64 maps = 0, unmaps = 0;  ///< pages put in or taken out of the block
+    u64 protects = 0;          ///< protection changes of pages in the block
+    std::string hot;           ///< the pages that faulted most: address, reads, writes (page type)
 };
 Stats TakeStats();
 

@@ -12,6 +12,8 @@
 #include <windows.h>
 #include <xmmintrin.h>
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -27,17 +29,6 @@ namespace {
 std::atomic<u64> s_faults{0}, s_cached{0}, s_other{0}, s_unmapped{0}, s_maps{0}, s_unmaps{0};
 
 } // namespace
-
-Stats TakeStats() {
-    Stats s;
-    s.faults = s_faults.exchange(0);
-    s.cached = s_cached.exchange(0);
-    s.other_memory = s_other.exchange(0);
-    s.unmapped = s_unmapped.exchange(0);
-    s.maps = s_maps.exchange(0);
-    s.unmaps = s_unmaps.exchange(0);
-    return s;
-}
 
 #ifdef _WIN32
 
@@ -89,24 +80,38 @@ constexpr std::size_t SECTION_SIZE = Memory::RAM_BLOCK_SIZE + SCRATCH_PAGES * PA
 constexpr std::size_t WINDOW = 128;                // bytes an instruction can reach from where it
                                                    // faulted (the widest copy is 32 words)
 
-// MAPPED_RO: a page the GPU's cache watches (Azahar's RasterizerCachedMemory) whose memory is up
-// to date (the GPU hasn't drawn there since it was last flushed): the game reads it directly, and
-// only a write faults (the cache has to hear of it). The GPU drawing there makes it fault again
-// for reads too (OnGpuWrite), until a read flushes it.
-enum : u8 { NONE = 0, MAPPED = 1, TEMPORARY = 2, MAPPED_RO = 3 };
+// A guest page is either out of the block (NONE: an access faults and the handler stands a
+// scratch page in for it, TEMPORARY), or a view of its RAM page (VIEW) with one of three
+// protections:
+//   RW: an ordinary page;
+//   RO: a page the GPU's cache watches (Azahar's RasterizerCachedMemory) whose memory is up to
+//       date: the game reads it directly; a write faults, so the cache hears of it first;
+//   NA: such a page the GPU has drawn on since it was last flushed (OnGpuWrite): any access
+//       faults, and flushes it first.
+// Moving between them is one VirtualProtect; the view stays.
+enum : u8 { NONE = 0, VIEW = 1, TEMPORARY = 2 };
+enum : u8 { RW = 0, RO = 1, NA = 2 };
 
 bool g_enabled = false;
 HANDLE g_section = nullptr;
 u8* g_view = nullptr;   // the section where Azahar reaches the RAM
 u8* g_arena = nullptr;  // the flat block
 std::vector<u8> g_state;      // per arena page
-std::vector<u32> g_offset;    // per guest page: its section page while MAPPED or MAPPED_RO
+std::vector<u8> g_prot;       // per guest page: its protection while VIEW
+std::vector<u32> g_offset;    // per guest page: its section page while VIEW
 std::vector<u8> g_dirty;      // per section page: the GPU drew there since it was last flushed
 std::map<u32, u32> g_holes;   // the arena's placeholders: first page -> end page
 std::shared_ptr<Memory::PageTable> g_table;
 Memory::MemorySystem* g_memory = nullptr;
 std::recursive_mutex g_mutex;
 PVOID g_handler = nullptr;
+
+std::atomic<u64> s_cached_reads{0}, s_cached_writes{0}, s_protects{0};
+std::map<u32, std::array<u32, 2>> g_hot;  // trace: faults per guest page this window (reads, writes)
+
+DWORD WinProtect(u8 prot) {
+    return prot == RW ? PAGE_READWRITE : prot == RO ? PAGE_READONLY : PAGE_NOACCESS;
+}
 
 // ── the arena's pages ──────────────────────────────────────────────────────────────────
 
@@ -150,19 +155,22 @@ bool IsolateHole(u32 page) {
     return true;
 }
 
-bool MapView(u32 page, u64 section_offset, bool read_only = false) {
+bool MapView(u32 page, u64 section_offset, u8 prot = RW) {
     if (!IsolateHole(page)) {
         LOG_CRITICAL(Core_ARM11, "fastmem: no placeholder at page {:05X}", page);
         return false;
     }
     void* at = g_arena + std::size_t{page} * PAGE;
-    void* view = pMapViewOfFile3(g_section, GetCurrentProcess(), at, section_offset, PAGE,
-                                 MEM_REPLACE_PLACEHOLDER, read_only ? PAGE_READONLY : PAGE_READWRITE,
-                                 nullptr, 0);
+    void* view = pMapViewOfFile3(g_section, GetCurrentProcess(), at, section_offset, PAGE, MEM_REPLACE_PLACEHOLDER,
+                                 prot == RW ? PAGE_READWRITE : PAGE_READONLY, nullptr, 0);
     if (view != at) {
         LOG_CRITICAL(Core_ARM11, "fastmem: can't map page {:05X} (error {})", page, GetLastError());
         g_holes.emplace(page, page + 1);
         return false;
+    }
+    if (prot == NA) {
+        DWORD old;
+        VirtualProtect(at, PAGE, PAGE_NOACCESS, &old);
     }
     s_maps.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -178,40 +186,60 @@ void UnmapView(u32 page) {
     s_unmaps.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool Protect(u32 page, u8 prot) {
+    DWORD old;
+    if (!VirtualProtect(g_arena + std::size_t{page} * PAGE, PAGE, WinProtect(prot), &old)) {
+        LOG_CRITICAL(Core_ARM11, "fastmem: can't protect page {:05X} (error {})", page, GetLastError());
+        return false;
+    }
+    g_prot[page] = prot;
+    s_protects.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool IsCached(Memory::PageType type) {
     return type == Memory::PageType::RasterizerCachedMemory;
 }
 
-/// Puts guest page `page` in the arena as the page table has it: the view of its RAM page, read
-/// only for a page the GPU's cache watches and hasn't drawn on, or nothing. A page the fault
+/// What guest page `page` should be in the block: its section page (NO_PAGE: out) and protection.
+std::pair<u32, u8> Desired(u32 page, const u8* pointer) {
+    if (pointer) {
+        return {SectionPage(pointer), RW};
+    }
+    if (g_memory && g_table && IsCached(g_table->attributes[page])) {
+        const u32 section_page = SectionPage(g_memory->GetCachedPagePointer(page << 12).GetPtr());
+        if (section_page != NO_PAGE) {
+            return {section_page, g_dirty[section_page] ? NA : RO};
+        }
+    }
+    return {NO_PAGE, RW};
+}
+
+/// Puts guest page `page` in the block as the page table has it (Desired). A page the fault
 /// handler is using is left to it (it applies this when done).
 void Apply(u32 page, const u8* pointer) {
     if (page >= GUEST_PAGES || g_state[page] == TEMPORARY) {
         return;
     }
-    u32 want = SectionPage(pointer);
-    bool read_only = false;
-    if (!pointer && g_memory && g_table && IsCached(g_table->attributes[page])) {
-        want = SectionPage(g_memory->GetCachedPagePointer(page << 12).GetPtr());
-        if (want != NO_PAGE && g_dirty[want]) {
-            want = NO_PAGE;
-        }
-        read_only = true;
-    }
-    if (g_state[page] == MAPPED || g_state[page] == MAPPED_RO) {
-        if (g_offset[page] == want && (g_state[page] == MAPPED_RO) == read_only) {
+    const auto [want, prot] = Desired(page, pointer);
+    if (g_state[page] == VIEW) {
+        if (g_offset[page] == want) {
+            if (g_prot[page] != prot) {
+                Protect(page, prot);
+            }
             return;
         }
         UnmapView(page);
     }
-    if (want != NO_PAGE && MapView(page, u64{want} * PAGE, read_only)) {
-        g_state[page] = read_only ? MAPPED_RO : MAPPED;
+    if (want != NO_PAGE && MapView(page, u64{want} * PAGE, prot)) {
+        g_state[page] = VIEW;
+        g_prot[page] = prot;
         g_offset[page] = want;
     }
 }
 
-/// The GPU drew on physical memory [start, start+size): the cached pages showing it read only
-/// fault again, so that a read flushes the drawing to memory first, as Azahar's slow path would.
+/// The GPU drew on physical memory [start, start+size): the cached pages showing it fault again,
+/// so that an access flushes the drawing to memory first, as Azahar's slow path would.
 void OnGpuWrite(PAddr start, u32 size) {
     if (!g_table || size == 0) {
         return;
@@ -241,8 +269,8 @@ void OnGpuWrite(PAddr start, u32 size) {
         g_dirty[section_page] = 1;
         for (const u64 vaddr : vaddrs) {
             const u64 page = vaddr / PAGE;
-            if (page < GUEST_PAGES && g_state[page] == MAPPED_RO && g_offset[page] == section_page) {
-                UnmapView(static_cast<u32>(page));
+            if (page < GUEST_PAGES && g_state[page] == VIEW && g_offset[page] == section_page) {
+                Apply(static_cast<u32>(page), g_table->GetPointerArray()[page]);
             }
         }
     }
@@ -277,7 +305,7 @@ void OnPageChange(const Memory::PageTable::Pointers* pointers, std::size_t idx, 
 
 // ── the fault handler ─────────────────────────────────────────────────────────────────
 
-enum class Kind : u8 { Cached, OtherMemory, Api, Unmapped };
+enum class Kind : u8 { Cached, OtherMemory, Api, Unmapped, Reprotect };
 
 struct Pending {
     u32 page;
@@ -298,39 +326,80 @@ u8* ScratchHost(u32 slot) {
 
 enum class Action { NotOurs, Retry, Step };
 
-/// An access to arena offset `offset` faulted: makes the page readable when that is all it takes
-/// (Retry: the instruction runs again), or stands it in with a scratch page holding what the
-/// access should see, for one instruction (Step).
+bool Readable(u32 page) {
+    return g_state[page] == VIEW && g_prot[page] != NA;
+}
+
+bool Writable(u32 page) {
+    return g_state[page] == VIEW && g_prot[page] == RW;
+}
+
+/// A cached page's view faulted: does what Azahar's slow path does before such an access (flush
+/// what the GPU drew there; before a write, invalidate what it holds there), then lets the
+/// instruction run on the view itself: again (Retry) once the page allows the access, or once,
+/// single-stepped, with the page made writable for it (Step).
+Action CachedViewFault(u32 page, u64 offset, bool write) {
+    const VAddr base = page << 12;
+    if (g_prot[page] == NA) {
+        g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Flush);
+        g_dirty[g_offset[page]] = 0;
+        Apply(page, g_table->GetPointerArray()[page]);
+    }
+    if (!write) {
+        s_cached_reads.fetch_add(1, std::memory_order_relaxed);
+        return Readable(page) ? Action::Retry : Action::NotOurs;
+    }
+    s_cached_writes.fetch_add(1, std::memory_order_relaxed);
+    if (Writable(page)) {
+        return Action::Retry;
+    }
+    // as Azahar's CPU writes, before the write: one of at most 8 bytes lets the cache drop its
+    // surfaces there (and so, often, stop watching the page); then the rest an instruction can reach
+    const u32 at = static_cast<u32>(offset);
+    const u32 reach = static_cast<u32>(std::min<u64>(WINDOW, u64{base} + PAGE - at));
+    const u32 head = std::min(reach, 8u);
+    g_memory->RasterizerFlushVirtualRegion(at, head, Memory::FlushMode::Invalidate);
+    if (reach > head) {
+        g_memory->RasterizerFlushVirtualRegion(at + head, reach - head, Memory::FlushMode::Invalidate);
+    }
+    if (g_state[page] != VIEW) {
+        return Action::NotOurs;
+    }
+    if (Writable(page)) {
+        return Action::Retry; // the cache let go of the page
+    }
+    // still watched (other surfaces there): writable for this one instruction
+    if (!Protect(page, RW)) {
+        return Action::NotOurs;
+    }
+    Pending& p = t_pending[t_pending_count++];
+    p.page = page;
+    p.kind = Kind::Reprotect;
+    return Action::Step;
+}
+
+/// An access to arena offset `offset` faulted: makes the page allow it when that is all it takes
+/// (Retry: the instruction runs again), or lets the instruction run once on a stand-in (Step).
 Action BeginFault(u64 offset, bool write) {
     std::scoped_lock lock{g_mutex};
     if (!g_table || !g_memory || t_pending_count >= SCRATCH_PAGES) {
         return Action::NotOurs;
     }
     const u32 page = static_cast<u32>(offset / PAGE);
-    if (page < GUEST_PAGES && (g_state[page] == MAPPED || (g_state[page] == MAPPED_RO && !write))) {
-        return Action::Retry; // there since (the GPU's cache let go of it)
-    }
     if (page < ARENA_PAGES && g_state[page] == TEMPORARY) {
         return Action::NotOurs; // can't fault on a page that is there
     }
-    if (page < GUEST_PAGES && g_state[page] == NONE && !write && IsCached(g_table->attributes[page]) &&
-        !g_table->GetPointerArray()[page]) {
-        // a read of a page the GPU drew on: its drawing to memory, then the page read only
-        g_memory->RasterizerFlushVirtualRegion(page << 12, PAGE, Memory::FlushMode::Flush);
-        const u32 section_page = SectionPage(g_memory->GetCachedPagePointer(page << 12).GetPtr());
-        if (section_page != NO_PAGE) {
-            g_dirty[section_page] = 0;
+    if (page < GUEST_PAGES && g_state[page] == VIEW) {
+        if (write ? Writable(page) : Readable(page)) {
+            return Action::Retry; // allowed since
         }
-        Apply(page, nullptr);
-        s_cached.fetch_add(1, std::memory_order_relaxed);
+        auto& hot = g_hot[page];
+        ++hot[write ? 1 : 0];
         s_faults.fetch_add(1, std::memory_order_relaxed);
-        if (g_state[page] == MAPPED || g_state[page] == MAPPED_RO) {
-            return Action::Retry;
-        }
+        s_cached.fetch_add(1, std::memory_order_relaxed);
+        return CachedViewFault(page, offset, write);
     }
-    if (page < GUEST_PAGES && g_state[page] == MAPPED_RO) {
-        UnmapView(page); // a write: the scratch page takes its place for the instruction
-    }
+    // out of the block: a scratch page with what the access should see, for one instruction
     const u32 slot = t_pending_count;
     Pending& p = t_pending[slot];
     p.page = page;
@@ -359,6 +428,10 @@ Action BeginFault(u64 offset, bool write) {
             p.kind = Kind::Api; // watchpoints, Luma's alias of physical memory: Azahar's own Read
         }
     }
+    if (page < GUEST_PAGES) {
+        auto& hot = g_hot[page];
+        ++hot[write ? 1 : 0];
+    }
     switch (p.kind) {
     case Kind::Cached: {
         g_memory->RasterizerFlushVirtualRegion(p.vaddr, p.length, Memory::FlushMode::Flush);
@@ -379,18 +452,16 @@ Action BeginFault(u64 offset, bool write) {
         s_other.fetch_add(1, std::memory_order_relaxed);
         break;
     case Kind::Unmapped:
+    case Kind::Reprotect:
         std::memset(window, 0, p.length);
         if (s_unmapped.fetch_add(1, std::memory_order_relaxed) < 20) {
             LOG_ERROR(HW_Memory, "fastmem: access to unmapped memory @ 0x{:08X}", p.vaddr);
         }
         break;
     }
-    if (page < GUEST_PAGES && (g_state[page] == MAPPED || (g_state[page] == MAPPED_RO && !write))) {
-        // flushing the GPU's cache let go of the page, which is now in the arena: run again
-        return Action::Retry;
-    }
-    if (page < GUEST_PAGES && g_state[page] == MAPPED_RO) {
-        UnmapView(page); // mapped read only again meanwhile; the write still needs the scratch page
+    if (page < GUEST_PAGES && g_state[page] == VIEW) {
+        // the flush put the page in the block meanwhile: run again on it
+        return write ? CachedViewFault(page, offset, write) : (Readable(page) ? Action::Retry : Action::NotOurs);
     }
     std::memcpy(p.before, window, p.length);
     if (!MapView(page, Memory::RAM_BLOCK_SIZE + u64{slot} * PAGE)) {
@@ -408,7 +479,8 @@ void EndFaults() {
     std::scoped_lock lock{g_mutex};
     for (u32 slot = 0; slot < t_pending_count; ++slot) {
         Pending& p = t_pending[slot];
-        if (p.page == NO_PAGE) {
+        if (p.kind == Kind::Reprotect) {
+            Apply(p.page, g_table->GetPointerArray()[p.page]);
             continue;
         }
         const u8* window = ScratchHost(slot) + (p.vaddr - u64{p.page} * PAGE);
@@ -424,8 +496,6 @@ void EndFaults() {
             case Kind::Cached: {
                 auto ref = g_memory->GetCachedPagePointer(p.vaddr + first);
                 std::memcpy(ref.GetPtr(), window + first, last - first);
-                // as Azahar's CPU writes: one of at most 8 bytes lets the cache drop its surfaces
-                // there (and so, often, stop watching the page); then the rest
                 const u32 head = std::min(last - first, 8u);
                 g_memory->RasterizerFlushVirtualRegion(p.vaddr + first, head, Memory::FlushMode::Invalidate);
                 if (last - first > head) {
@@ -445,6 +515,7 @@ void EndFaults() {
                 }
                 break;
             case Kind::Unmapped:
+            case Kind::Reprotect:
                 if (s_unmapped.load(std::memory_order_relaxed) < 20) {
                     LOG_ERROR(HW_Memory, "fastmem: write to unmapped memory @ 0x{:08X}", p.vaddr + first);
                 }
@@ -584,6 +655,7 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
             return nullptr;
         }
         g_state.assign(ARENA_PAGES, NONE);
+        g_prot.assign(GUEST_PAGES, RW);
         g_dirty.assign(Memory::RAM_BLOCK_SIZE / PAGE, 0);
         g_offset.assign(GUEST_PAGES, NO_PAGE);
         g_holes.clear();
@@ -613,7 +685,36 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
     return g_arena;
 }
 
+Stats TakeStats() {
+    Stats s;
+    s.faults = s_faults.exchange(0);
+    s.cached = s_cached.exchange(0);
+    s.cached_reads = s_cached_reads.exchange(0);
+    s.cached_writes = s_cached_writes.exchange(0);
+    s.other_memory = s_other.exchange(0);
+    s.unmapped = s_unmapped.exchange(0);
+    s.maps = s_maps.exchange(0);
+    s.unmaps = s_unmaps.exchange(0);
+    s.protects = s_protects.exchange(0);
+    std::scoped_lock lock{g_mutex};
+    std::vector<std::pair<u32, std::array<u32, 2>>> hot(g_hot.begin(), g_hot.end());
+    g_hot.clear();
+    std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) {
+        return a.second[0] + a.second[1] > b.second[0] + b.second[1];
+    });
+    for (std::size_t i = 0; i < hot.size() && i < 8; ++i) {
+        const auto& [page, n] = hot[i];
+        s.hot += fmt::format("{}{:08X} r{} w{} ({})", i ? ", " : "", page << 12, n[0], n[1],
+                             g_table && page < GUEST_PAGES ? static_cast<int>(g_table->attributes[page]) : -1);
+    }
+    return s;
+}
+
 #else // !_WIN32
+
+Stats TakeStats() {
+    return {};
+}
 
 bool Available() {
     return false;

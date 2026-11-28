@@ -89,9 +89,11 @@ void PerfReport(PerfClock::time_point now, float seconds) {
     if (Fastmem::Enabled()) {
         const auto fm = Fastmem::TakeStats();
         LOG_INFO(Core_ARM11,
-                 "perf: fastmem: {} slow accesses ({} to the GPU's cached pages, {} to other memory, {} "
-                 "unmapped), {} pages mapped, {} unmapped",
-                 fm.faults, fm.cached, fm.other_memory, fm.unmapped, fm.maps, fm.unmaps);
+                 "perf: fastmem: {} slow accesses ({} to the GPU's cached pages: {} reads after it drew, "
+                 "{} writes; {} to other memory, {} unmapped), {} pages mapped, {} unmapped, {} "
+                 "protection changes; most: {}",
+                 fm.faults, fm.cached, fm.cached_reads, fm.cached_writes, fm.other_memory, fm.unmapped,
+                 fm.maps, fm.unmaps, fm.protects, fm.hot);
     }
     (void)seconds;
     perf = PerfWindow{};
