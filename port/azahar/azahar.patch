@@ -1990,10 +1990,138 @@ index 97a3a64..4237032 100644
      if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
          return;
 diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
-index 6a17a70..3e542d7 100644
+index 6a17a70..f238132 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
-@@ -1042,6 +1042,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
+@@ -602,16 +602,18 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
+ 
+         params.res_scale = src_surface.res_scale;
+         SurfaceId tmp_surface_id = CreateSurface(params, initial_flags);
++        // MH4U port: creating a surface can move them all (see ValidateSurface)
++        Surface& src_surface_now = slot_surfaces[src_surface_id];
+         Surface& tmp_surface = slot_surfaces[tmp_surface_id];
+         sentenced.emplace_back(tmp_surface_id, runtime.GetResourceTick());
+ 
+         const TextureBlit blit = {
+-            .src_level = src_surface.LevelOf(params.addr),
++            .src_level = src_surface_now.LevelOf(params.addr),
+             .dst_level = 0,
+             .src_rect = rect,
+             .dst_rect = tmp_surface.GetScaledRect(),
+         };
+-        runtime.BlitTextures(src_surface, tmp_surface, blit);
++        runtime.BlitTextures(src_surface_now, tmp_surface, blit);
+         return tmp_surface_id;
+     }
+     if (info.width != (min_width << max_level) || info.height != (min_height << max_level)) {
+@@ -779,11 +781,15 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
+                         boost::icl::length(color_vp_interval));
+     }
+     if (depth_id) {
++        depth_surface = &slot_surfaces[depth_id]; // MH4U port: the color validation may move it
+         depth_level = depth_surface->LevelOf(depth_params.addr);
+         depth_surface->flags |= SurfaceFlagBits::RenderTarget;
+         ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),
+                         boost::icl::length(depth_vp_interval));
+     }
++    // MH4U port: validating can load a pack's texture and move every surface (see ValidateSurface)
++    color_surface = color_id ? &slot_surfaces[color_id] : nullptr;
++    depth_surface = depth_id ? &slot_surfaces[depth_id] : nullptr;
+ 
+     const FramebufferParams fb_params = {
+         .color_id = color_id,
+@@ -967,23 +973,27 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+         return;
+     }
+ 
+-    Surface& surface = slot_surfaces[surface_id];
++    // MH4U port: a pack's texture loaded right here (synchronous custom loading) swaps a new
++    // surface into slot_surfaces, which can grow and move every surface: a reference taken
++    // before it dangled, and marking it valid wrote into freed memory (a crash on the title
++    // menu with a texture pack). Look the surface up again each time instead.
++    const auto surface_ref = [this, surface_id]() -> Surface& { return slot_surfaces[surface_id]; };
+     const SurfaceInterval validate_interval(addr, addr + size);
+ 
+-    if (surface.type == SurfaceType::Fill) {
+-        ASSERT_MSG(surface.IsRegionValid(validate_interval),
++    if (surface_ref().type == SurfaceType::Fill) {
++        ASSERT_MSG(surface_ref().IsRegionValid(validate_interval),
+                    "Attempted to validate a non-valid fill surface");
+         return;
+     }
+ 
+-    SurfaceRegions validate_regions = surface.invalid_regions & validate_interval;
++    SurfaceRegions validate_regions = surface_ref().invalid_regions & validate_interval;
+ 
+     if (validate_regions.empty()) {
+         return;
+     }
+ 
+     auto notify_validated = [&](SurfaceInterval interval) {
+-        surface.MarkValid(interval);
++        surface_ref().MarkValid(interval);
+         validate_regions.erase(interval);
+     };
+ 
+@@ -991,48 +1001,48 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
+                            "RasterizerCache::ValidateSurface (from {:#x} to {:#x})", addr,
+                            addr + size};
+ 
+-    u32 level = surface.LevelOf(addr);
+-    SurfaceInterval level_interval = surface.LevelInterval(level);
++    u32 level = surface_ref().LevelOf(addr);
++    SurfaceInterval level_interval = surface_ref().LevelInterval(level);
+     while (!validate_regions.empty()) {
+         // Take an invalid interval from the validation regions and clamp it
+         // to the current level interval. If the interval is empty
+         // then we have validated the entire level so move to the next.
+         const auto interval = *validate_regions.begin() & level_interval;
+         if (boost::icl::is_empty(interval)) {
+-            level_interval = surface.LevelInterval(++level);
++            level_interval = surface_ref().LevelInterval(++level);
+             continue;
+         }
+ 
+         // Look for a valid surface to copy from.
+-        const SurfaceParams params = surface.FromInterval(interval);
++        const SurfaceParams params = surface_ref().FromInterval(interval);
+         const SurfaceId copy_surface_id =
+             FindMatch<MatchFlags::Copy>(params, ScaleMatch::Ignore, interval);
+         if (copy_surface_id && copy_surface_id != surface_id) {
+             Surface& copy_surface = slot_surfaces[copy_surface_id];
+             const SurfaceInterval copy_interval = copy_surface.GetCopyableInterval(params);
+-            CopySurface(copy_surface, surface, copy_interval);
++            CopySurface(copy_surface, surface_ref(), copy_interval);
+             notify_validated(copy_interval);
+             continue;
+         }
+ 
+         // Try to find surface in cache with different format
+         // that can can be reinterpreted to the requested format.
+-        if (ValidateByReinterpretation(surface, params, interval)) {
++        if (ValidateByReinterpretation(surface_ref(), params, interval)) {
+             notify_validated(interval);
+             continue;
+         }
+ 
+         FlushRegion(params.addr, params.size);
+         if (!use_custom_textures || !UploadCustomSurface(surface_id, interval)) {
+-            UploadSurface(surface, interval);
++            UploadSurface(surface_ref(), interval);
+         }
+         notify_validated(params.GetInterval());
+     }
+ 
+     // Filtered mipmaps often look really bad. We can achieve better quality by
+     // generating them from the base level.
+-    if (surface.res_scale != 1 && level != 0) {
+-        runtime.GenerateMipmaps(surface);
++    if (surface_ref().res_scale != 1 && level != 0) {
++        runtime.GenerateMipmaps(surface_ref());
+     }
+ }
+ 
+@@ -1042,6 +1052,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
  
      const SurfaceParams load_info = surface.FromInterval(interval);
      ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
@@ -2003,7 +2131,7 @@ index 6a17a70..3e542d7 100644
  
      const auto staging = runtime.FindStaging(
          load_info.width * load_info.height * surface.GetInternalBytesPerPixel(), true);
-@@ -1094,6 +1097,9 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+@@ -1094,6 +1107,9 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
      Surface& surface = slot_surfaces[surface_id];
      const SurfaceParams load_info = surface.FromInterval(interval);
      ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
@@ -2013,7 +2141,7 @@ index 6a17a70..3e542d7 100644
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1116,8 +1122,15 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+@@ -1116,8 +1132,15 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
      surface.flags |= SurfaceFlagBits::Custom;
  
      const auto upload = [this, level, surface_id, material]() -> bool {
@@ -2031,7 +2159,7 @@ index 6a17a70..3e542d7 100644
          if (!slot_surfaces[surface_id].IsCustom()) {
              const SurfaceBase old_surface{slot_surfaces[surface_id]};
              const SurfaceId old_id =
-@@ -1353,6 +1366,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1353,6 +1376,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
