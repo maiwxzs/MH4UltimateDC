@@ -20,6 +20,7 @@
 #include "core/hle/kernel/process.h"
 #include "core/memory.h"
 #include "fastmem.h"
+#include "common/file_util.h"
 #include "fiber.h"
 #include "hooks.h"
 #include "profiler.h"
@@ -124,6 +125,16 @@ RCallCounts g_call_counts = nullptr;
 constexpr u32 RC_BUILD_FASTMEM = 3;
 /// The loaded library reaches guest memory at ctx->mem + address (fastmem), not via the page table.
 bool g_fastmem = false;
+
+/// The code library's functions as (host address, 3DS address), for the profiler and crash report.
+std::vector<std::pair<std::uintptr_t, u32>> GuestFunctionTable() {
+    std::vector<std::pair<std::uintptr_t, u32>> out;
+    out.reserve(g_functions.size());
+    for (const auto& [addr, fn] : g_functions) {
+        out.emplace_back(reinterpret_cast<std::uintptr_t>(fn), addr & ~1u);
+    }
+    return out;
+}
 
 const std::unordered_map<u32, RFunc>& Functions() {
     return g_functions;
@@ -269,6 +280,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
         Fastmem::Disable();
     }
     g_fastmem = fastmem;
+    Profiler::InstallCrashReport(FileUtil::GetUserPath(FileUtil::UserPath::LogDir) + "mh4u_crash.txt",
+                                 GuestFunctionTable);
     g_call_counts = library->GetSymbol<RCallCounts>("rc_call_counts");
     g_library = std::move(library);
     SetCode(info);
@@ -335,14 +348,7 @@ void ARM_Recomp::Execute(s64 budget) {
     ctx->budget = budget;
     running = slot.get();
     running_context = loaded;
-    Profiler::Tick(Hooks::TraceProfileSeconds(), [] {
-        std::vector<std::pair<std::uintptr_t, u32>> out;
-        out.reserve(g_functions.size());
-        for (const auto& [addr, fn] : g_functions) {
-            out.emplace_back(reinterpret_cast<std::uintptr_t>(fn), addr & ~1u);
-        }
-        return out;
-    });
+    Profiler::Tick(Hooks::TraceProfileSeconds(), GuestFunctionTable);
     const float trace_perf = Hooks::TracePerfSeconds();
     const auto exec_start = trace_perf > 0.0f ? PerfClock::now() : PerfClock::time_point{};
     host->SwitchTo(*running->fiber);

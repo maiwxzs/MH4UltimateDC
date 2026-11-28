@@ -1890,6 +1890,21 @@ index a30ab0a..08b51ed 100644
          member.user_data.moderator = true;
          LOG_INFO(Network, "User {} is a moderator", std::string(room_information.host_username));
      }
+diff --git a/src/video_core/custom_textures/custom_tex_manager.cpp b/src/video_core/custom_textures/custom_tex_manager.cpp
+index f289430..8cd6c51 100644
+--- a/src/video_core/custom_textures/custom_tex_manager.cpp
++++ b/src/video_core/custom_textures/custom_tex_manager.cpp
+@@ -290,7 +290,9 @@ void CustomTexManager::DumpTexture(const SurfaceParams& params, u32 level, std::
+ Material* CustomTexManager::GetMaterial(u64 data_hash) {
+     const auto it = material_map.find(data_hash);
+     if (it == material_map.end()) {
+-        LOG_WARNING(Render, "Unable to find replacement for surface with hash {:016X}", data_hash);
++        // MH4U port: a debug line, not a warning: with a pack that replaces some textures, every
++        // upload of every other one said it (thousands a second, a 15 MB log)
++        LOG_DEBUG(Render, "Unable to find replacement for surface with hash {:016X}", data_hash);
+         return nullptr;
+     }
+     return it->second.get();
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
 index 87b7707..2d2f6a2 100644
 --- a/src/video_core/gpu.cpp

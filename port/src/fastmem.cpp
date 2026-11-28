@@ -498,9 +498,11 @@ Action BeginFault(u64 offset, bool write) {
         auto& hot = g_hot[page];
         ++hot[write ? 1 : 0];
     }
-    if (p.kind == Kind::OtherMemory && !write) {
-        // memory outside the RAM the game reads (the shared page): a read-only copy in the block,
-        // brought up to date every frame (OnFrame)
+    if (p.kind == Kind::OtherMemory && !write && (page == 0x1FF80 || page == 0x1FF81)) {
+        // the config memory and the shared page (Azahar's own, the system's clock and such),
+        // which the game reads often: a read-only copy in the block, brought up to date every
+        // frame (OnFrame). Not other memory outside the RAM: a service's, say, could change
+        // within a frame or go away.
         const u8* page_source = g_table->GetPointerArray()[page];
         for (u32 i = 0; i < MIRROR_PAGES; ++i) {
             if (g_mirror_page[i] != NO_PAGE) {

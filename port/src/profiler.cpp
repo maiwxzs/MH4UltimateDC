@@ -22,6 +22,7 @@
 #include <mmsystem.h>
 #include <psapi.h>
 
+#include "common/logging/backend.h"
 #include "common/logging/log.h"
 
 namespace Port::Profiler {
@@ -328,7 +329,97 @@ void Report(Buffer& b, double seconds) {
     LOG_INFO(Core, "profile: the game's functions (3DS addresses):{}", Top(by_game, b.n, 15));
 }
 
+// ── the crash report ─────────────────────────────────────────────────────────────
+
+std::string crash_path;
+std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*crash_guest_functions)() = nullptr;
+
+/// Where `pc` is: mh4u.exe's function, the game's (by its 3DS address), or another module's export.
+std::string Describe(std::uint64_t pc) {
+    const Module* m = ModuleOf(pc);
+    if (!m) {
+        return fmt::format("{:016X}", pc);
+    }
+    const auto exe_base = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
+    if (m->base == exe_base) {
+        return fmt::format("{:016X} {}", pc, ExeSymbol(pc, exe_base));
+    }
+    if (!guest.empty() && guest.front().first >= m->base && guest.front().first < m->end) {
+        auto it = std::upper_bound(guest.begin(), guest.end(), std::pair<std::uintptr_t, std::uint32_t>{pc, ~0u});
+        if (it != guest.begin()) {
+            --it;
+            return fmt::format("{:016X} game function {:08X} (+{:X})", pc, it->second, pc - it->first);
+        }
+    }
+    return fmt::format("{:016X} {}", pc, ExportSymbol(*m, pc));
+}
+
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    std::FILE* f = std::fopen(crash_path.c_str(), "w");
+    if (f) {
+        const auto* r = info->ExceptionRecord;
+        const auto* c = info->ContextRecord;
+        std::fprintf(f, "mh4u crash: exception %08lX at %p\n", r->ExceptionCode, r->ExceptionAddress);
+        if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+            std::fprintf(f, "  %s address %016llX\n",
+                         r->ExceptionInformation[0] == 1 ? "writing" : r->ExceptionInformation[0] == 8 ? "running" : "reading",
+                         static_cast<unsigned long long>(r->ExceptionInformation[1]));
+        }
+        std::fprintf(f, "  rax %016llX rbx %016llX rcx %016llX rdx %016llX\n  rsi %016llX rdi %016llX rsp %016llX rbp %016llX\n"
+                        "  r8  %016llX r9  %016llX r10 %016llX r11 %016llX\n  r12 %016llX r13 %016llX r14 %016llX r15 %016llX\n",
+                     c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rsp, c->Rbp, c->R8, c->R9, c->R10, c->R11, c->R12,
+                     c->R13, c->R14, c->R15);
+        std::fflush(f);
+        if (modules.empty()) {
+            ReadModules();
+        }
+        if (guest.empty() && crash_guest_functions) {
+            guest = crash_guest_functions();
+            std::sort(guest.begin(), guest.end());
+        }
+        std::fprintf(f, "where: %s\n", Describe(c->Rip).c_str());
+        std::fflush(f);
+        // the faulting thread's stack, from its context
+        CONTEXT ctx = *c;
+        std::fprintf(f, "stack:\n");
+        for (int i = 0; i < 48 && ctx.Rip; ++i) {
+            DWORD64 image_base = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+            if (!fn) {
+                // a leaf: the return address is at rsp
+                ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+                ctx.Rsp += 8;
+            } else {
+                void* handler_data = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+            }
+            if (!ctx.Rip) {
+                break;
+            }
+            std::fprintf(f, "  %s\n", Describe(ctx.Rip).c_str());
+            std::fflush(f);
+        }
+        std::fclose(f);
+    }
+    LOG_CRITICAL(Core, "mh4u crashed (exception {:08X}); the report is in {}", info->ExceptionRecord->ExceptionCode,
+                 crash_path);
+    Common::Log::Stop();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 } // namespace
+
+void InstallCrashReport(const std::string& path,
+                        std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)()) {
+    crash_path = path;
+    crash_guest_functions = guest_functions;
+    SetUnhandledExceptionFilter(CrashFilter);
+}
 
 void Tick(float seconds, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)()) {
     if (seconds <= 0.0f) {
@@ -385,6 +476,8 @@ void Tick(float seconds, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (
 namespace Port::Profiler {
 
 void Tick(float, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*)()) {}
+
+void InstallCrashReport(const std::string&, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*)()) {}
 
 } // namespace Port::Profiler
 

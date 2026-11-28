@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -17,5 +18,10 @@ namespace Port::Profiler {
 /// `seconds` > 0, and every `seconds` logs and starts a new window. `guest_functions` gives the
 /// code library's functions as (host address, 3DS address), asked once.
 void Tick(float seconds, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)());
+
+/// Windows: an unhandled exception (a crash) writes `path`: the exception, the registers and the
+/// faulting thread's stack, named as the profiler names things. Elsewhere: nothing.
+void InstallCrashReport(const std::string& path,
+                        std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)());
 
 } // namespace Port::Profiler
