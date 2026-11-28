@@ -1738,7 +1738,7 @@ index c1dbbd0..f0a0274 100644
  
  u8* MemorySystem::GetPhysicalPointer(PAddr address) {
 diff --git a/src/core/memory.h b/src/core/memory.h
-index d490734..b38a407 100644
+index d490734..a06df23 100644
 --- a/src/core/memory.h
 +++ b/src/core/memory.h
 @@ -74,6 +74,9 @@ struct PageTable {
@@ -1792,7 +1792,7 @@ index d490734..b38a407 100644
  class MemorySystem {
  public:
      explicit MemorySystem(Core::System& system);
-@@ -705,6 +728,17 @@ public:
+@@ -705,6 +728,20 @@ public:
  
      void UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size);
  
@@ -1806,6 +1806,9 @@ index d490734..b38a407 100644
 +    /// (it drew there: memory is older than the cache until flushed), for the port's fastmem.
 +    using GpuWriteCallback = void (*)(PAddr start, u32 size);
 +    inline static GpuWriteCallback on_gpu_write = nullptr;
++    /// MH4U port: told when the GPU's cache loads physical memory [start, start+size) into a
++    /// surface (the CPU's writes there must be heard of again from then on).
++    inline static GpuWriteCallback on_gpu_read = nullptr;
 +
  private:
      template <typename T>
@@ -1972,10 +1975,30 @@ index 97a3a64..4237032 100644
      if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
          return;
 diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
-index 6a17a70..a2185b3 100644
+index 6a17a70..fb03304 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
-@@ -1353,6 +1353,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1042,6 +1042,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
+ 
+     const SurfaceParams load_info = surface.FromInterval(interval);
+     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
++    if (Memory::MemorySystem::on_gpu_read) [[unlikely]] {
++        Memory::MemorySystem::on_gpu_read(load_info.addr, load_info.end - load_info.addr); // MH4U port
++    }
+ 
+     const auto staging = runtime.FindStaging(
+         load_info.width * load_info.height * surface.GetInternalBytesPerPixel(), true);
+@@ -1094,6 +1097,9 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+     Surface& surface = slot_surfaces[surface_id];
+     const SurfaceParams load_info = surface.FromInterval(interval);
+     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
++    if (Memory::MemorySystem::on_gpu_read) [[unlikely]] {
++        Memory::MemorySystem::on_gpu_read(load_info.addr, load_info.end - load_info.addr); // MH4U port
++    }
+ 
+     MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
+     if (!source_ptr) [[unlikely]] {
+@@ -1353,6 +1359,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});

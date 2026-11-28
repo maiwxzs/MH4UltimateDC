@@ -85,7 +85,9 @@ constexpr std::size_t WINDOW = 128;                // bytes an instruction can r
 // protections:
 //   RW: an ordinary page;
 //   RO: a page the GPU's cache watches (Azahar's RasterizerCachedMemory) whose memory is up to
-//       date: the game reads it directly; a write faults, so the cache hears of it first;
+//       date: the game reads it directly; a write faults, so the cache hears of it first: the
+//       whole page is invalidated in the cache, and the page is the CPU's (RW, g_cpu_owned)
+//       until the cache next loads memory there (OnGpuRead);
 //   NA: such a page the GPU has drawn on since it was last flushed (OnGpuWrite): any access
 //       faults, and flushes it first.
 // Moving between them is one VirtualProtect; the view stays.
@@ -100,6 +102,7 @@ std::vector<u8> g_state;      // per arena page
 std::vector<u8> g_prot;       // per guest page: its protection while VIEW
 std::vector<u32> g_offset;    // per guest page: its section page while VIEW
 std::vector<u8> g_dirty;      // per section page: the GPU drew there since it was last flushed
+std::vector<u8> g_cpu_owned;  // per guest page: a cached page invalidated for the CPU's writes
 std::map<u32, u32> g_holes;   // the arena's placeholders: first page -> end page
 std::shared_ptr<Memory::PageTable> g_table;
 Memory::MemorySystem* g_memory = nullptr;
@@ -204,14 +207,20 @@ bool IsCached(Memory::PageType type) {
 /// What guest page `page` should be in the block: its section page (NO_PAGE: out) and protection.
 std::pair<u32, u8> Desired(u32 page, const u8* pointer) {
     if (pointer) {
+        g_cpu_owned[page] = 0;
         return {SectionPage(pointer), RW};
     }
     if (g_memory && g_table && IsCached(g_table->attributes[page])) {
         const u32 section_page = SectionPage(g_memory->GetCachedPagePointer(page << 12).GetPtr());
         if (section_page != NO_PAGE) {
-            return {section_page, g_dirty[section_page] ? NA : RO};
+            if (g_dirty[section_page]) {
+                g_cpu_owned[page] = 0;
+                return {section_page, NA};
+            }
+            return {section_page, g_cpu_owned[page] ? RW : RO};
         }
     }
+    g_cpu_owned[page] = 0;
     return {NO_PAGE, RW};
 }
 
@@ -238,13 +247,10 @@ void Apply(u32 page, const u8* pointer) {
     }
 }
 
-/// The GPU drew on physical memory [start, start+size): the cached pages showing it fault again,
-/// so that an access flushes the drawing to memory first, as Azahar's slow path would.
-void OnGpuWrite(PAddr start, u32 size) {
-    if (!g_table || size == 0) {
-        return;
-    }
-    std::scoped_lock lock{g_mutex};
+/// Calls `fn(section_page, aliases)` for each page of physical memory [start, start+size) in the
+/// RAM, with the guest pages Azahar's cache maps it at (as PhysicalToVirtualAddressForRasterizer).
+template <class Fn>
+void ForPhysicalPages(PAddr start, u32 size, Fn&& fn) {
     const u64 end = u64{start} + size;
     for (u64 paddr = start & ~u64{PAGE - 1}; paddr < end; paddr += PAGE) {
         u32 section_page;
@@ -263,17 +269,52 @@ void OnGpuWrite(PAddr start, u32 size) {
         } else {
             continue;
         }
-        if (g_dirty[section_page]) {
-            continue;
-        }
-        g_dirty[section_page] = 1;
-        for (const u64 vaddr : vaddrs) {
-            const u64 page = vaddr / PAGE;
+        std::array<u32, 2> pages{NO_PAGE, NO_PAGE};
+        for (std::size_t i = 0; i < 2; ++i) {
+            const u64 page = vaddrs[i] / PAGE;
             if (page < GUEST_PAGES && g_state[page] == VIEW && g_offset[page] == section_page) {
-                Apply(static_cast<u32>(page), g_table->GetPointerArray()[page]);
+                pages[i] = static_cast<u32>(page);
             }
         }
+        fn(section_page, pages);
     }
+}
+
+/// The GPU drew on physical memory [start, start+size): the cached pages showing it fault again,
+/// so that an access flushes the drawing to memory first, as Azahar's slow path would.
+void OnGpuWrite(PAddr start, u32 size) {
+    if (!g_table || size == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_mutex};
+    ForPhysicalPages(start, size, [](u32 section_page, const std::array<u32, 2>& pages) {
+        if (g_dirty[section_page]) {
+            return;
+        }
+        g_dirty[section_page] = 1;
+        for (const u32 page : pages) {
+            if (page != NO_PAGE) {
+                Apply(page, g_table->GetPointerArray()[page]);
+            }
+        }
+    });
+}
+
+/// The GPU's cache loaded physical memory [start, start+size): the CPU's writes there have to be
+/// heard of again, so the pages it had for writing are read only again.
+void OnGpuRead(PAddr start, u32 size) {
+    if (!g_table || size == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_mutex};
+    ForPhysicalPages(start, size, [](u32, const std::array<u32, 2>& pages) {
+        for (const u32 page : pages) {
+            if (page != NO_PAGE && g_cpu_owned[page]) {
+                g_cpu_owned[page] = 0;
+                Apply(page, g_table->GetPointerArray()[page]);
+            }
+        }
+    });
 }
 
 void UnmapAll() {
@@ -368,7 +409,17 @@ Action CachedViewFault(u32 page, u64 offset, bool write) {
     if (Writable(page)) {
         return Action::Retry; // the cache let go of the page
     }
-    // still watched (other surfaces there): writable for this one instruction
+    // still watched (other surfaces there): the whole page invalidated, and the CPU's to write
+    // until the cache loads it again (OnGpuRead)
+    g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Invalidate);
+    if (g_state[page] == VIEW && g_prot[page] != NA) {
+        g_cpu_owned[page] = 1;
+        Apply(page, g_table->GetPointerArray()[page]);
+    }
+    if (Writable(page)) {
+        return Action::Retry;
+    }
+    // (not expected) writable for this one instruction
     if (!Protect(page, RW)) {
         return Action::NotOurs;
     }
@@ -627,6 +678,7 @@ bool Enable(std::string& error) {
     }
     Memory::PageTable::Pointers::on_change = OnPageChange;
     Memory::MemorySystem::on_gpu_write = OnGpuWrite;
+    Memory::MemorySystem::on_gpu_read = OnGpuRead;
     Memory::SetRamAllocator({AllocateRam, ReleaseRam});
     g_enabled = true;
     return true;
@@ -656,6 +708,7 @@ u8* Bind(const std::shared_ptr<Memory::PageTable>& table, Memory::MemorySystem& 
         }
         g_state.assign(ARENA_PAGES, NONE);
         g_prot.assign(GUEST_PAGES, RW);
+        g_cpu_owned.assign(GUEST_PAGES, 0);
         g_dirty.assign(Memory::RAM_BLOCK_SIZE / PAGE, 0);
         g_offset.assign(GUEST_PAGES, NO_PAGE);
         g_holes.clear();
