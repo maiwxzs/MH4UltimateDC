@@ -48,6 +48,7 @@ struct AutoClock {
     int ceiling = 0;       // after a slowdown, the most it may go back to for a while
     u32 hold_until = 0;    // no raising before this (SDL ticks)
     u32 ceiling_until = 0;
+    int slow = 0;          // measurements in a row the game ran slower than the 3DS
 
     void Measured(Core::System& system, int config_clock, double speed, u32 now) {
         const int most = std::clamp(config_clock, 5, 400);
@@ -63,16 +64,22 @@ struct AutoClock {
             ceiling = most;
         }
         int next = applied;
-        if (speed > 0.0 && speed < 0.95 && applied > least) {
+        // a moment's stall (a pack's textures loading the first time, a loading screen) is no
+        // reason to come down: only a slowdown that lasts (1.5 s) is the PC not keeping up
+        slow = speed > 0.0 && speed < 0.95 ? slow + 1 : 0;
+        if (slow >= 3 && applied > least) {
+            slow = 0;
             next = std::max(least, applied - 20);
             ceiling = next;           // where it held: don't climb past it for a while
             hold_until = now + 4000;
-            ceiling_until = now + 30000;
+            ceiling_until = now + 15000;
         } else if (speed >= 0.995 && now >= hold_until && applied < std::min(most, ceiling)) {
             next = std::min({most, ceiling, applied + 5});
             hold_until = now + 1000;
         }
         if (next != applied) {
+            LOG_INFO(Frontend, "CPU clock {}% -> {}% (the game at {:.0f}% of the 3DS's speed)",
+                     applied, next, speed * 100.0);
             applied = next;
             Settings::values.cpu_clock_percentage = static_cast<u32>(next);
             system.CoreTiming().UpdateClockSpeed(static_cast<u32>(next));
