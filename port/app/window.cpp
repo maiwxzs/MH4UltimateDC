@@ -8,7 +8,9 @@
 
 #include "common/logging/log.h"
 #include "config.h"
+#include "common/settings.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/perf_stats.h"
 #include "icon.h"
 #include "input.h"
@@ -35,6 +37,49 @@ namespace {
 constexpr u32 CURSOR_IDLE_MS = 2000;  // full screen: the mouse cursor hides after this long
 constexpr u32 TITLE_EVERY_MS = 2000;
 constexpr u32 MEASURE_EVERY_MS = 500;  // the frame rate, for the title and the counter
+
+// The CPU clock speed in mh4u-app.ini is the most it runs at: when the PC can't keep up (the game
+// running slower than the 3DS, the counter's amber), it comes down until it can, and goes back up
+// while the PC keeps up. Above 100% a busy scene holds more frames, but only as many as the PC
+// can emulate in time; this keeps the most it can without slowing the game down.
+struct AutoClock {
+    int applied = 0;       // the clock set now (0: not yet)
+    int configured = 0;    // config.cpu_clock when it was set
+    int ceiling = 0;       // after a slowdown, the most it may go back to for a while
+    u32 hold_until = 0;    // no raising before this (SDL ticks)
+    u32 ceiling_until = 0;
+
+    void Measured(Core::System& system, int config_clock, double speed, u32 now) {
+        const int most = std::clamp(config_clock, 5, 400);
+        const int least = std::min(100, most);
+        if (configured != config_clock || applied == 0) {
+            configured = config_clock;
+            applied = most;
+            ceiling = most;
+            hold_until = ceiling_until = 0;
+            return; // the menu set it itself
+        }
+        if (now >= ceiling_until) {
+            ceiling = most;
+        }
+        int next = applied;
+        if (speed > 0.0 && speed < 0.95 && applied > least) {
+            next = std::max(least, applied - 20);
+            ceiling = next;           // where it held: don't climb past it for a while
+            hold_until = now + 4000;
+            ceiling_until = now + 30000;
+        } else if (speed >= 0.995 && now >= hold_until && applied < std::min(most, ceiling)) {
+            next = std::min({most, ceiling, applied + 5});
+            hold_until = now + 1000;
+        }
+        if (next != applied) {
+            applied = next;
+            Settings::values.cpu_clock_percentage = static_cast<u32>(next);
+            system.CoreTiming().UpdateClockSpeed(static_cast<u32>(next));
+        }
+    }
+};
+AutoClock auto_clock;
 } // namespace
 
 std::unique_ptr<Window> Window::Create(Core::System& system, Api api, const Config& config,
@@ -473,6 +518,7 @@ void Window::PollEvents() {
             last_measure = now;
             const auto stats = system.GetAndResetPerfStats();
             fps = stats.game_fps;
+            auto_clock.Measured(system, config.cpu_clock, stats.emulation_speed, now);
             Ui::SetFpsMeasure(fps, fps > 0.0 ? 1000.0 / fps : 0.0, stats.emulation_speed);
         }
         if (now - last_title >= TITLE_EVERY_MS) {

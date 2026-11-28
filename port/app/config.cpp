@@ -384,8 +384,9 @@ check_updates = {}
 # Azahar's New 3DS mode: on, off or auto (off while custom textures are on: the HD texture pack's
 # monsters show only then; on otherwise)
 new_3ds = {}
-# the CPU's clock speed in % of the 3DS's (5-400): above 100 a busy scene keeps a high frame
-# rate (fps in mh4u.ini) at the cost of more work for your PC; the same as Azahar's CPU Clock Speed
+# the most the CPU's clock speed goes to, in % of the 3DS's (5-400): above 100 a busy scene keeps
+# a high frame rate (fps in mh4u.ini) at the cost of more work for your PC; it comes down by itself
+# (not below 100) while your PC can't keep up, and goes back up when it can
 cpu_clock = {}
 # fast_forward_key runs the game this fast while you play alone, in % of the 3DS's speed
 # (110-1000; 0 = as fast as your PC can)
@@ -544,7 +545,10 @@ void Apply(const Config& c) {
     v.custom_textures = c.custom_textures;
     v.is_new_3ds = c.new_3ds == "auto" ? !c.custom_textures : IsOn(c.new_3ds);
     v.cpu_clock_percentage = static_cast<u32>(std::clamp(c.cpu_clock, 5, 400));
-    v.async_custom_loading = true;
+    // a pack's textures load when first drawn, on the emulation thread: loaded in the background
+    // instead, a replacement could land on a surface the cache had dropped meanwhile, and the GPU
+    // lost its device (fighting with a texture pack); a pack's PNGs decode in a few milliseconds
+    v.async_custom_loading = false;
     if (!c.shader.empty()) {
         v.pp_shader_name = c.shader;
     }

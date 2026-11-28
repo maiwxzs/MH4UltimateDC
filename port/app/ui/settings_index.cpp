@@ -72,8 +72,7 @@ const Row ROWS[] = {
      "fps counter frame rate counter show fps frametime ms performance stats overlay corner f3", "", "", false,
      false, "mh4u-app.ini [Display] fps_counter"},
     {"display.cpu_clock", "display.frame_rate", S, "CPU clock speed", nullptr,
-     "The emulated CPU's speed, in % of a 3DS's. Raise it if a busy scene can't hold your frame rate; too much can "
-     "make the game misbehave.",
+     "The most the emulated CPU runs at, in % of a 3DS's. It comes down by itself while your PC can't keep up.",
      "cpu clock speed overclock emulation slow slowdown lag busy performance game", "", "", false, false,
      "mh4u-app.ini [Game] cpu_clock"},
     {"display.refresh_rate", "display.frame_rate", S, "Screen refresh rate", nullptr,

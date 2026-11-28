@@ -291,11 +291,24 @@ void ForPhysicalPages(PAddr start, u32 size, Fn&& fn) {
 
 /// The GPU drew on physical memory [start, start+size): the cached pages showing it fault again,
 /// so that an access flushes the drawing to memory first, as Azahar's slow path would.
+u64 g_clean_generation = 0;  // counts dirty marks cleared (a flush), for OnGpuWrite's shortcut
+
 void OnGpuWrite(PAddr start, u32 size) {
     if (!g_table || size == 0) {
         return;
     }
+    // the GPU draws into the same render target over and over: once its pages are all marked, a
+    // call for the same range has nothing to do until a flush clears one of them
+    static PAddr last_start = 0;
+    static u32 last_size = 0;
+    static u64 last_generation = ~u64{0};
+    if (start == last_start && size == last_size && last_generation == g_clean_generation) {
+        return;
+    }
     std::scoped_lock lock{g_mutex};
+    last_start = start;
+    last_size = size;
+    last_generation = g_clean_generation;
     ForPhysicalPages(start, size, [](u32 section_page, const std::array<u32, 2>& pages) {
         if (g_dirty[section_page]) {
             return;
@@ -393,6 +406,7 @@ Action CachedViewFault(u32 page, u64 offset, bool write) {
     if (g_prot[page] == NA) {
         g_memory->RasterizerFlushVirtualRegion(base, PAGE, Memory::FlushMode::Flush);
         g_dirty[g_offset[page]] = 0;
+        ++g_clean_generation;
         Apply(page, g_table->GetPointerArray()[page]);
     }
     if (!write) {

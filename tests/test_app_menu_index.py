@@ -375,7 +375,7 @@ def test_search_the_keys_bound(driver):
 
 
 def test_search_help_only_is_tier_two(driver):
-    _, found = search(driver, "misbehave")
+    _, found = search(driver, "comes down")
     assert found == [(2, "display.cpu_clock")]
 
 

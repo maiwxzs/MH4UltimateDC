@@ -188,6 +188,24 @@ class Analyzer:
                 return mask - c + 1
         return None
 
+    def _scan_bound(self, ins: Insn) -> int | None:
+        """Last resort, with no compare to read the bound from (a code mod may have put a call
+        that sets the flags in its place): the table's own words, while they look like entries.
+        LDR PC tables hold word-aligned code addresses near the jump; ADD PC tables hold B
+        instructions. The first word that doesn't (the code after the table) ends it."""
+        n = 0
+        while n < MAX_JUMP_TABLE:
+            w = self.img.read32(ins.jt_base + 4 * n)
+            if w is None:
+                break
+            if ins.jt_kind == "addpc":
+                if w >> 24 != 0xEA:
+                    break
+            elif w & 3 or not self.img.in_text(w) or abs(w - ins.addr) > 0x10000:
+                break
+            n += 1
+        return n or None
+
     def jump_table(self, ins: Insn, f: "Function | None" = None) -> list[int] | None:
         n = self._cmp_bound(ins)
         if n is None and f is not None:
@@ -199,6 +217,10 @@ class Analyzer:
                         break
         if n is None and f is not None:
             n = self._subs_bound(ins, f)
+        if n is None and ins.cond != AL:
+            # a conditional table jump (LDRCC PC, ...) is guarded by flags set somewhere we
+            # couldn't follow; an index past the real bound falls through, as on the 3DS
+            n = self._scan_bound(ins)
         if n is None or n <= 0 or n > MAX_JUMP_TABLE:
             return None
         if ins.jt_kind == "addpc":
