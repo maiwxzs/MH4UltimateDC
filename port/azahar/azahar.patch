@@ -1990,7 +1990,7 @@ index 97a3a64..4237032 100644
      if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
          return;
 diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
-index 6a17a70..fb03304 100644
+index 6a17a70..3e542d7 100644
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
 @@ -1042,6 +1042,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
@@ -2013,7 +2013,25 @@ index 6a17a70..fb03304 100644
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1353,6 +1359,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
+@@ -1116,8 +1122,15 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+     surface.flags |= SurfaceFlagBits::Custom;
+ 
+     const auto upload = [this, level, surface_id, material]() -> bool {
+-        ASSERT_MSG(True(slot_surfaces[surface_id].flags & SurfaceFlagBits::Custom),
+-                   "Surface is not suitable for custom upload, aborting!");
++        // MH4U port: with asynchronous loading this runs frames later, and the surface may have
++        // been unregistered since (the CPU wrote over it): it waits in `sentenced` with the tick
++        // it was dropped at. Swapping the custom surface into that slot handed brand-new images to
++        // the garbage collector, which destroyed them while the worker still had their first
++        // barrier to record (a crash in the driver, entering a quest with a texture pack).
++        const auto flags = slot_surfaces[surface_id].flags;
++        if (False(flags & SurfaceFlagBits::Registered) || False(flags & SurfaceFlagBits::Custom)) {
++            return false;
++        }
+         if (!slot_surfaces[surface_id].IsCustom()) {
+             const SurfaceBase old_surface{slot_surfaces[surface_id]};
+             const SurfaceId old_id =
+@@ -1353,6 +1366,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
