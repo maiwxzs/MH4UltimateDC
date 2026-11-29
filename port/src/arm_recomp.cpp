@@ -18,6 +18,7 @@
 #include "core/core_timing.h"
 #include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/kernel/thread.h"
 #include "core/memory.h"
 #include "video_core/gpu.h"
 #include "fastmem.h"
@@ -62,6 +63,11 @@ struct PerfWindow {
     s64 slack_max = 0;
     s64 gsp_wait_ns = 0;  // the game's threads parked waiting for the GPU's interrupt event
     u32 gsp_waits = 0;
+    // while a command list runs: whether another of the game's threads is ready to run (what a
+    // GPU on its own thread would let run meanwhile), by thread (id -> lists, priority)
+    u32 lists_with_ready = 0;
+    std::map<u32, std::pair<u32, u32>> ready_during_lists;
+    std::map<u32, u32> list_submitters;  // thread id -> lists it sent
 };
 PerfWindow perf;
 PerfClock::time_point g_list_done{};  // when the last command list was done (none: epoch)
@@ -72,6 +78,23 @@ void OnGpuCommand(u32 id, s64 ns) {
     ++perf.gsp_n[slot];
     if (id == 1) {
         g_list_done = PerfClock::now();
+        auto& kernel = Core::System::GetInstance().Kernel();
+        const auto current = kernel.GetCurrentThreadManager().GetCurrentThread();
+        const auto process = kernel.GetCurrentProcess();
+        if (current) {
+            ++perf.list_submitters[current->thread_id];
+        }
+        bool any = false;
+        for (const auto& thread : kernel.GetCurrentThreadManager().GetThreadList()) {
+            if (thread && thread.get() != current && thread->status == Kernel::ThreadStatus::Ready &&
+                thread->owner_process.lock() == process) {
+                any = true;
+                auto& v = perf.ready_during_lists[thread->thread_id];
+                ++v.first;
+                v.second = thread->current_priority;
+            }
+        }
+        perf.lists_with_ready += any;
     }
 }
 
@@ -124,6 +147,24 @@ void PerfReport(PerfClock::time_point now, float seconds) {
              "waiting for the GPU (x{}); its threads waited for the GPU's interrupt {:.1f}% (x{})",
              gsp.empty() ? "nothing" : gsp, perf.slack_n ? static_cast<double>(perf.slack_ns) / 1e3 / perf.slack_n : 0.0,
              static_cast<double>(perf.slack_max) / 1e3, perf.slack_n, pct(perf.gsp_wait_ns), perf.gsp_waits);
+    std::string submitters, ready;
+    for (const auto& [tid, n] : perf.list_submitters) {
+        submitters += fmt::format("{}thread {} x{}", submitters.empty() ? "" : ", ", tid, n);
+    }
+    std::vector<std::pair<u32, std::pair<u32, u32>>> by_count(perf.ready_during_lists.begin(),
+                                                             perf.ready_during_lists.end());
+    std::sort(by_count.begin(), by_count.end(),
+              [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+    for (std::size_t i = 0; i < by_count.size() && i < 4; ++i) {
+        ready += fmt::format("{}thread {} (priority {}) {:.0f}%", i ? ", " : "", by_count[i].first,
+                             by_count[i].second.second,
+                             perf.gsp_n[1] ? 100.0 * by_count[i].second.first / perf.gsp_n[1] : 0.0);
+    }
+    LOG_INFO(Core_ARM11,
+             "perf: the GPU: command lists sent by {}; another of the game's threads ready to run during "
+             "{:.0f}% of them ({})",
+             submitters.empty() ? "nobody" : submitters,
+             perf.gsp_n[1] ? 100.0 * perf.lists_with_ready / perf.gsp_n[1] : 0.0, ready.empty() ? "none" : ready);
     if (Fastmem::Enabled()) {
         const auto fm = Fastmem::TakeStats();
         LOG_INFO(Core_ARM11,
