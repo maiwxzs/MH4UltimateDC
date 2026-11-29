@@ -1965,10 +1965,21 @@ index 87b7707..fffa274 100644
  
  void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
 diff --git a/src/video_core/gpu.h b/src/video_core/gpu.h
-index ac19b4c..0da3e31 100644
+index ac19b4c..75423db 100644
 --- a/src/video_core/gpu.h
 +++ b/src/video_core/gpu.h
-@@ -69,6 +69,10 @@ public:
+@@ -63,12 +63,21 @@ public:
+     /// Executes the provided GSP command.
+     void Execute(const Service::GSP::Command& command);
+ 
++    /// MH4U port: told after each GSP command the game queues (its id, the host nanoseconds it
++    /// took), for the port's trace_perf.
++    using CommandTrace = void (*)(u32 id, s64 ns);
++    inline static CommandTrace on_command_traced = nullptr;
++
+     /// Updates GPU display framebuffer configuration using the specified parameters.
+     void SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info);
+ 
      /// Sets the LCD color fill configuration for the top and bottom screens.
      void SetColorFill(const Pica::ColorFill& fill);
  
@@ -2501,3 +2512,33 @@ index c502a7b..0ce8f80 100644
      const auto frame_limit = Settings::GetFrameLimit();
  
      // If vsync is enabled attempt to use mailbox mode in case the user wants to speedup/slowdown
+diff --git a/src/core/hle/service/gsp/gsp_gpu.cpp b/src/core/hle/service/gsp/gsp_gpu.cpp
+index aeb2f03..8785f2e 100644
+--- a/src/core/hle/service/gsp/gsp_gpu.cpp
++++ b/src/core/hle/service/gsp/gsp_gpu.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <chrono>
+ #include <span>
+ #include <vector>
+ #include <boost/serialization/base_object.hpp>
+@@ -679,7 +680,16 @@ void GSP_GPU::TriggerCmdReqQueue(Kernel::HLERequestContext& ctx) {
+ 
+         // Decode and execute command
+         system.perf_stats->BeginGPUProcessing();
+-        gpu.Execute(command);
++        if (VideoCore::GPU::on_command_traced) [[unlikely]] {
++            const auto start = std::chrono::steady_clock::now(); // MH4U port: trace_perf
++            gpu.Execute(command);
++            VideoCore::GPU::on_command_traced(
++                static_cast<u32>(command.id.Value()),
++                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
++                    .count());
++        } else {
++            gpu.Execute(command);
++        }
+         system.perf_stats->EndGPUProcessing();
+ 
+         if (command.stop) {

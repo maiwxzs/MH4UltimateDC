@@ -19,6 +19,7 @@
 #include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/process.h"
 #include "core/memory.h"
+#include "video_core/gpu.h"
 #include "fastmem.h"
 #include "common/file_util.h"
 #include "fiber.h"
@@ -50,8 +51,29 @@ struct PerfWindow {
     std::array<u32, 128> svc_n{};
     std::map<std::string, std::pair<s64, u32>> ipc;  // service -> time, requests
     u64 frames_at_start = 0;
+    // the GPU's commands, by GSP command id (0 DMA, 1 command list, 2 memory fill, 3 display
+    // transfer, 4 texture copy, 5 cache flush), timed in GPU::Execute
+    std::array<s64, 8> gsp_ns{};
+    std::array<u32, 8> gsp_n{};
+    // how much the game does between a command list done and its next wait for the GPU (the
+    // GSP's interrupt event): what a GPU on its own thread could do alongside the game
+    s64 slack_ns = 0;
+    u32 slack_n = 0;
+    s64 slack_max = 0;
+    s64 gsp_wait_ns = 0;  // the game's threads parked waiting for the GPU's interrupt event
+    u32 gsp_waits = 0;
 };
 PerfWindow perf;
+PerfClock::time_point g_list_done{};  // when the last command list was done (none: epoch)
+
+void OnGpuCommand(u32 id, s64 ns) {
+    const std::size_t slot = std::min<std::size_t>(id, perf.gsp_ns.size() - 1);
+    perf.gsp_ns[slot] += ns;
+    ++perf.gsp_n[slot];
+    if (id == 1) {
+        g_list_done = PerfClock::now();
+    }
+}
 
 s64 Ns(PerfClock::duration d) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
@@ -87,6 +109,21 @@ void PerfReport(PerfClock::time_point now, float seconds) {
         line += fmt::format("{}{} {:.1f}%", i ? ", " : "", top[i].second, pct(top[i].first));
     }
     LOG_INFO(Core_ARM11, "perf: the system calls' time: {}", line);
+    static constexpr const char* gsp_names[] = {"DMA", "command lists", "memory fills", "display transfers",
+                                                "texture copies", "cache flushes", "other", "other"};
+    std::string gsp;
+    for (std::size_t i = 0; i < perf.gsp_ns.size(); ++i) {
+        if (perf.gsp_n[i]) {
+            gsp += fmt::format("{}{} x{} {:.1f}% ({:.0f} us each)", gsp.empty() ? "" : ", ", gsp_names[i],
+                               perf.gsp_n[i], pct(perf.gsp_ns[i]),
+                               static_cast<double>(perf.gsp_ns[i]) / 1e3 / perf.gsp_n[i]);
+        }
+    }
+    LOG_INFO(Core_ARM11,
+             "perf: the GPU: {}; after a command list the game ran {:.0f} us on average (at most {:.0f}) before "
+             "waiting for the GPU (x{}); its threads waited for the GPU's interrupt {:.1f}% (x{})",
+             gsp.empty() ? "nothing" : gsp, perf.slack_n ? static_cast<double>(perf.slack_ns) / 1e3 / perf.slack_n : 0.0,
+             static_cast<double>(perf.slack_max) / 1e3, perf.slack_n, pct(perf.gsp_wait_ns), perf.gsp_waits);
     if (Fastmem::Enabled()) {
         const auto fm = Fastmem::TakeStats();
         LOG_INFO(Core_ARM11,
@@ -503,6 +540,7 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
     ctx->r[15] = next_pc & ~1u;
     thumb = (next_pc & 1) != 0;
     rc_apply_rounding(0); // Azahar's own code runs with the default rounding
+    PerfClock::time_point gpu_wait_start{};  // trace_perf: this thread waits for the GPU's interrupt
     if (Hooks::TracePerfSeconds() > 0.0f) {
         std::string service;
         if (imm == 0x32) { // SendSyncRequest: which service
@@ -512,7 +550,35 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
                 }
             }
         }
+        VideoCore::GPU::on_command_traced = OnGpuCommand;
+        bool gpu_wait = false;
+        if (imm == 0x24 || imm == 0x25) { // WaitSynchronization1 / N: on the GPU's interrupt event?
+            if (const auto process = system.Kernel().GetCurrentProcess()) {
+                const auto is_gpu_event = [&](u32 handle) {
+                    const auto object = process->handle_table.GetGeneric(handle);
+                    return object && object->GetName() == "GSP_GPU::interrupt_event";
+                };
+                if (imm == 0x24) {
+                    gpu_wait = is_gpu_event(ctx->r[0]);
+                } else {
+                    for (u32 i = 0; i < ctx->r[2] && i < 16 && !gpu_wait; ++i) {
+                        gpu_wait = is_gpu_event(system.Memory().Read32(ctx->r[1] + 4 * i));
+                    }
+                }
+            }
+        }
         const auto t0 = PerfClock::now();
+        if (gpu_wait) {
+            ++perf.gsp_waits;
+            if (g_list_done != PerfClock::time_point{}) {
+                const s64 slack = Ns(t0 - g_list_done);
+                perf.slack_ns += slack;
+                perf.slack_max = std::max(perf.slack_max, slack);
+                ++perf.slack_n;
+                g_list_done = {};
+            }
+            gpu_wait_start = t0;
+        }
         svc_context.CallSVC(imm);
         const s64 spent = Ns(PerfClock::now() - t0);
         const std::size_t slot = imm & 0x7f;
@@ -535,6 +601,9 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
         // The kernel wants another thread (or another core) to run, or already switched
         // threads during the call: park this one until its context is loaded again.
         YieldToHost();
+    }
+    if (gpu_wait_start != PerfClock::time_point{}) {
+        perf.gsp_wait_ns += Ns(PerfClock::now() - gpu_wait_start);
     }
     slice_start = ctx->budget = GetTimer().GetDowncount();
     rc_apply_rounding(ctx->fpscr);
