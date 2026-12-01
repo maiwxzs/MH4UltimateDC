@@ -145,6 +145,8 @@ struct Options {
                                 // animations, times this (150 or 1.5: half again as fast)
     bool trace_actions = false;  // trace_actions / MH4U_TRACE_ACTIONS: log the hunters' actions as
                                  // they change (to find carving's and gathering's)
+    bool trace_hp = false;  // trace_hp / MH4U_TRACE_HP: log the monsters' health and the hunters
+                            // seen in a quest (for a health scale by the number of hunters)
     NetSync::Mode net_sync = NetSync::Mode::Session;  // net_sync / MH4U_NET_SYNC
     float net_sync_slack = 0;  // net_sync_slack / MH4U_NET_SYNC_SLACK: ms, 0 = the default
     u32 filters_off = 0;    // bloom, motion_blur, depth_of_field, radial_blur, haze = off: the
@@ -329,6 +331,8 @@ void Set(Options& o, const std::string& key, const std::string& value) {
         o.trace_perf = IsOff(value) ? 0.0f : std::max(0.0f, std::strtof(value.c_str(), nullptr));
     } else if (key == "trace_actions") {
         o.trace_actions = IsOn(value);
+    } else if (key == "trace_hp") {
+        o.trace_hp = IsOn(value);
     } else if (key == "trace_layout") {
         o.trace_layout = static_cast<u32>(std::max(0L, std::strtol(value.c_str(), nullptr, 10)));
     } else if (key == "trace_frames") {
@@ -396,6 +400,7 @@ Options LoadOptions(std::vector<std::string>& log) {
         {"MH4U_RENDER_FLAGS_CLEAR", "render_flags_clear"},
         {"MH4U_TRACE_LAYOUT", "trace_layout"},
         {"MH4U_TRACE_ACTIONS", "trace_actions"},
+        {"MH4U_TRACE_HP", "trace_hp"},
         {"MH4U_GATHER_SPEED", "gather_speed"},
         {"MH4U_NET_SYNC", "net_sync"},
         {"MH4U_NET_SYNC_SLACK", "net_sync_slack"},
@@ -1107,8 +1112,86 @@ void SetMotionSpeed(RCtx* ctx, RFunc original) {
     original(ctx);
 }
 
+// ── trace_hp: the monsters' health in a quest, and how many hunters are in it ────────────────
+// A monster's health is in its work (uEnemy + 0xE28, Heavenfall's enemy_em): +0x3E8 the health
+// now (s32), +0x3EC the top (s32), +0x3F8 a factor on the top (f32: a heal stops at top x factor,
+// 0x0093b9f8), +0x1C0 its id. Its damage of the frame comes off in 0x009200cc (this: the uEnemy),
+// once a frame from its update. The log, to compare two players' PCs in one quest: each monster
+// when first seen (with the hunters seen in the last second), then its health every 3 emulated
+// seconds while it changes, and when it reaches 0.
+constexpr u32 ENEMY_WORK = 0xE28;
+constexpr u32 EM_ID = 0x1C0, EM_HP = 0x3E8, EM_HP_TOP = 0x3EC, EM_HP_FACTOR = 0x3F8;
+struct TracedMonster {
+    double logged_at = 0;
+    s32 logged_hp = 0;
+    bool dead = false;
+};
+std::unordered_map<u32, TracedMonster> traced_monsters;  // by uEnemy
+std::unordered_map<u32, u64> hunters_seen;                // uMHchar -> the frame it last moved
+double traced_quest_at = -1e9;                            // the last monster's step (a new quest after a gap)
+
+u32 HuntersSeen() {
+    u32 n = 0;
+    for (const auto& [chr, at] : hunters_seen) {
+        n += frames - at < 120;
+    }
+    return n;
+}
+
+void EnemyDamageStep(RCtx* ctx, RFunc original) {
+    const u32 enemy = ctx->r[0];
+    original(ctx);
+    if (!options.trace_hp || enemy == 0) {
+        return;
+    }
+    const u32 em = rd32(ctx, enemy + ENEMY_WORK);
+    if (em == 0) {
+        return;
+    }
+    const double now = EmulatedSeconds();
+    if (now - traced_quest_at > 30.0) {
+        traced_monsters.clear();  // a new quest: the old monsters' memory is reused
+        LOG_INFO(Frontend, "hp: a quest's monsters, {} hunter(s) seen", HuntersSeen());
+    }
+    traced_quest_at = now;
+    const s32 hp = static_cast<s32>(rd32(ctx, em + EM_HP));
+    const s32 top = static_cast<s32>(rd32(ctx, em + EM_HP_TOP));
+    const u32 factor_bits = rd32(ctx, em + EM_HP_FACTOR);
+    float factor;
+    std::memcpy(&factor, &factor_bits, sizeof factor);
+    const u8 id = rd8(ctx, em + EM_ID);
+    auto [it, fresh] = traced_monsters.try_emplace(enemy);
+    TracedMonster& m = it->second;
+    if (fresh) {
+        std::string hunters;
+        for (const auto& [chr, at] : hunters_seen) {
+            if (frames - at < 120) {
+                hunters += fmt::format(" {:08X}", chr);
+            }
+        }
+        LOG_INFO(Frontend, "hp: t={:.1f} monster {:08X} id {} health {} top {} factor {:.3f}; hunters seen {}:{}", now,
+                 enemy, id, hp, top, factor, HuntersSeen(), hunters);
+        m.logged_at = now;
+        m.logged_hp = hp;
+        return;
+    }
+    if (hp <= 0 && !m.dead) {
+        m.dead = true;
+        LOG_INFO(Frontend, "hp: t={:.1f} monster {:08X} id {} health 0 (top {}); hunters seen {}", now, enemy, id, top,
+                 HuntersSeen());
+    } else if (hp != m.logged_hp && now - m.logged_at >= 3.0) {
+        LOG_INFO(Frontend, "hp: t={:.1f} monster {:08X} id {} health {} ({:+}) top {} factor {:.3f} ({:.1f}%)", now,
+                 enemy, id, hp, hp - m.logged_hp, top, factor, top > 0 ? 100.0 * hp / top : 0.0);
+        m.logged_at = now;
+        m.logged_hp = hp;
+    }
+}
+
 void CharMove(RCtx* ctx, RFunc original) {
     const u32 chr = ctx->r[0];
+    if (options.trace_hp && chr != 0 && IsHunter(ctx, chr)) {
+        hunters_seen[chr] = frames;
+    }
     const bool hasten = options.gather_speed > 1.001f && chr != 0 && IsHunter(ctx, chr);
     // the registers the update was called with, for its extra runs
     u32 args[4] = {ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]};
@@ -1790,6 +1873,7 @@ constexpr Hook HOOKS[] = {
     {0x00acccd0, "cResult::update", ResultUpdate},
     {0x00b48880, "uMHchar::move", CharMove},
     {0x00b065d4, "uMHchar::setMotionSpeed", SetMotionSpeed},
+    {0x009200cc, "uEnemy::damageStep", EnemyDamageStep},
     {0x00bfcfd8, "sMhCamera::turnByInput", CameraTurnByInput},
     {0x00b7c010, "QuestFlow::startQuest", StartQuest},
     {0x0065c18c, "aQuest::playing", QuestPlaying},
@@ -1844,6 +1928,9 @@ std::vector<std::string> Install(const RCodeInfo& info) {
     // a new boot (Azahar can start the game again in the same process): nothing carries over
     // from the last one, whose emulated clock and game objects are gone
     frames = 0;
+    traced_monsters.clear();
+    hunters_seen.clear();
+    traced_quest_at = -1e9;
     owner_regions.clear();
     quest_start_held = 0;
     quest_list_release = quest_start = 0;

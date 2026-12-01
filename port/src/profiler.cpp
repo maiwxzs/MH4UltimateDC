@@ -414,6 +414,54 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 
 } // namespace
 
+std::string GuestStack(int max) {
+    if (modules.empty()) {
+        ReadModules();
+    }
+    if (guest.empty() && crash_guest_functions) {
+        guest = crash_guest_functions();
+        std::sort(guest.begin(), guest.end());
+    }
+    if (guest.empty()) {
+        return "";
+    }
+    CONTEXT ctx{};
+    RtlCaptureContext(&ctx);
+    std::string out;
+    int found = 0;
+    for (int i = 0; i < 64 && ctx.Rip && found < max; ++i) {
+        DWORD64 image_base = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+        if (!fn) {
+            ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+            ctx.Rsp += 8;
+        } else {
+            void* handler_data = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
+        }
+        if (!ctx.Rip) {
+            break;
+        }
+        const std::uintptr_t pc = ctx.Rip;
+        if (pc < guest.front().first) {
+            continue;
+        }
+        auto it = std::upper_bound(guest.begin(), guest.end(), std::pair<std::uintptr_t, std::uint32_t>{pc, ~0u});
+        if (it == guest.begin()) {
+            continue;
+        }
+        --it;
+        const Module* m = ModuleOf(pc);
+        if (!m || guest.front().first < m->base || guest.front().first >= m->end) {
+            continue;
+        }
+        out += fmt::format("{}{:08X}+{:X}", out.empty() ? "" : " < ", it->second, pc - it->first);
+        ++found;
+    }
+    return out;
+}
+
 void InstallCrashReport(const std::string& path,
                         std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)()) {
     crash_path = path;
@@ -478,6 +526,10 @@ namespace Port::Profiler {
 void Tick(float, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*)()) {}
 
 void InstallCrashReport(const std::string&, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*)()) {}
+
+std::string GuestStack(int) {
+    return "";
+}
 
 } // namespace Port::Profiler
 

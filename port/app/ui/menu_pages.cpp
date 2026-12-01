@@ -684,11 +684,11 @@ void Menu::DrawControls() {
             std::string value = Lower(config.pad_extra[e]);
             if (ChooseValue(fmt::format("##{}", PAD_EXTRA_NAMES[e]).c_str(), value,
                             {"off", "a", "b", "x", "y", "l", "r", "zl", "zr", "start", "select", "up", "down",
-                             "left", "right", "map", "pause", "fast_forward", "key_guides", "fps_counter", "take_all"},
+                             "left", "right", "map", "pause", "fast_forward", "key_guides", "fps_counter"},
                             {"Off", "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "START", "SELECT", "D-pad up",
                              "D-pad down", "D-pad left", "D-pad right", "Map / whole touch screen",
                              "Pause (playing alone)", "Fast forward (playing alone)", "Show / hide the key guides",
-                             "Frame-rate counter", "Take every reward"})) {
+                             "Frame-rate counter"})) {
                 config.pad_extra[e] = value;
                 ControlsChanged();
             }

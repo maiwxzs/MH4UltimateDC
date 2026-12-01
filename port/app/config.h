@@ -75,8 +75,6 @@ struct Config {
     /// Playing alone (not in a room): stops the game where it is, and runs it at
     /// fast_forward_speed (speed.h). A key a settings file already uses elsewhere isn't taken.
     std::string pause_key = "P";
-    /// The quest rewards' "take every item" (Input::TakeAllRewards); empty: no key
-    std::string take_all_key;
     std::string fast_forward_key = "Tab";
     bool fast_forward_hold = false;  ///< fast only while the key is held (off: press to start and stop)
     /// auto: the keyboard and mouse's way (the mouse turns the camera, the key guides show) while

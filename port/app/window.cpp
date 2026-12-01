@@ -149,7 +149,6 @@ void Window::ReadKeys() {
     key_guides_key = Input::KeyCode(config.key_guides_key);
     pause_keys = Input::KeyCodes(config.pause_key);
     fast_forward_keys = Input::KeyCodes(config.fast_forward_key);
-    take_all_keys = Input::KeyCodes(config.take_all_key);
     tap_keys.clear();
     for (const auto& tap : config.touch_taps) {
         const auto codes = Input::KeyCodes(tap.keys);
@@ -302,13 +301,6 @@ void Window::OnKey(int scancode, bool down, u16 modifiers) {
         }
         return;
     }
-    // the quest rewards' "take every item" (input.cpp)
-    if (std::find(take_all_keys.begin(), take_all_keys.end(), scancode) != take_all_keys.end()) {
-        if (down && !is_secondary) {
-            Input::TakeAllRewards();
-        }
-        return;
-    }
     // pause and fast forward (speed.h): the main loop does what they ask
     if (std::find(pause_keys.begin(), pause_keys.end(), scancode) != pause_keys.end()) {
         Speed::Get().PauseKey(down, SDL_GetTicks());
@@ -327,7 +319,7 @@ void Window::OnKey(int scancode, bool down, u16 modifiers) {
 
 void Window::PadExtraAction(int button, bool down) {
     // a stick's click given one of the port's own actions (Config::pad_extra: map,
-    // pause, fast_forward, key_guides, fps_counter, take_all); one given a 3DS button is the input
+    // pause, fast_forward, key_guides, fps_counter); one given a 3DS button is the input
     // profile's (input.cpp)
     static constexpr int BUTTONS[Config::PAD_EXTRA_COUNT] = {SDL_CONTROLLER_BUTTON_LEFTSTICK,
                                                            SDL_CONTROLLER_BUTTON_RIGHTSTICK};
@@ -348,10 +340,6 @@ void Window::PadExtraAction(int button, bool down) {
         } else if (action == "key_guides") {
             if (down) {
                 Ui::ToggleKeyGuides();
-            }
-        } else if (action == "take_all") {
-            if (down) {
-                Input::TakeAllRewards();
             }
         } else if (action == "fps_counter") {
             if (down) {

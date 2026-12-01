@@ -24,4 +24,9 @@ void Tick(float seconds, std::vector<std::pair<std::uintptr_t, std::uint32_t>> (
 void InstallCrashReport(const std::string& path,
                         std::vector<std::pair<std::uintptr_t, std::uint32_t>> (*guest_functions)());
 
+/// Windows: the game's functions on the calling thread's stack, innermost first, as
+/// "XXXXXXXX+off" (3DS address of the function, offset into its recompiled code), at most `max`;
+/// for trace_perf's look at where the game sends work to the GPU and waits for it. Elsewhere: "".
+std::string GuestStack(int max);
+
 } // namespace Port::Profiler

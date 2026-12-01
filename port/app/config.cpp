@@ -224,7 +224,6 @@ Config Load() {
     c.fullscreen_key = str("Controls", "fullscreen_key", c.fullscreen_key);
     c.fps_counter_key = str("Controls", "fps_counter_key", c.fps_counter_key);
     c.pause_key = str("Controls", "pause_key", c.pause_key);
-    c.take_all_key = str("Controls", "take_all_key", c.take_all_key);
     c.fast_forward_key = str("Controls", "fast_forward_key", c.fast_forward_key);
     c.fast_forward_hold = flag("Controls", "fast_forward_hold", c.fast_forward_hold);
     // the touch taps (taps.h), touch_tap_1 to touch_tap_8
@@ -340,7 +339,7 @@ camera_invert_y = {}
     }
     sticks += "# each stick's click (free on a 3DS) as a further button for a 3DS button (A, B, X, Y, L, R,\n"
               "# ZL, ZR, START, SELECT, UP, DOWN, LEFT, RIGHT), one of the port's actions (map, pause,\n"
-              "# fast_forward, key_guides, fps_counter, take_all) or off\n";
+              "# fast_forward, key_guides, fps_counter) or off\n";
     for (int i = 0; i < Config::PAD_EXTRA_COUNT; ++i) {
         sticks += fmt::format("{} = {}\n", PAD_EXTRA_NAMES[i], c.pad_extra[i]);
     }
@@ -473,9 +472,6 @@ fps_counter_key = {}
 pause_key = {}
 fast_forward_key = {}
 fast_forward_hold = {}
-# in the quest rewards, with Receive items or Send to item box chosen: A on every slot of the
-# reward box in turn (a full pouch shows the game's message). Empty: no key
-take_all_key = {}
 # touch taps: while one of a tap's keys is held, the touch screen is touched at the tap's point
 # (x 0-319 from its left edge, y 0-239 from its top edge, in its own pixels), say an item
 # shortcut or a panel; a name after the point is what the key guides show. Up to 8, touch_tap_1
@@ -525,7 +521,7 @@ catalog_url = {}
                        c.mouse_vertical, OnOff(c.mouse_invert_y), OnOff(c.mouse_invert_x), c.mouse_deadzone, sticks, c.item_prev, c.item_next,
                        c.stylus_key, c.key_guides, c.key_guides_key, c.controller_auto ? "auto" : "off", keys,
                        params, c.touch_screen_key, c.fullscreen_key, c.fps_counter_key, c.pause_key,
-                       c.fast_forward_key, OnOff(c.fast_forward_hold), c.take_all_key, taps, c.nickname, c.join, c.password,
+                       c.fast_forward_key, OnOff(c.fast_forward_hold), taps, c.nickname, c.join, c.password,
                        c.host, c.room_port, c.room_name, c.room_members, c.lobby, c.token,
                        OnOff(c.room_public), OnOff(c.lan_discovery), c.last_room, c.catalog_url);
 }

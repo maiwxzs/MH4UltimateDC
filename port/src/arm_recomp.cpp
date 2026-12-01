@@ -68,6 +68,8 @@ struct PerfWindow {
     u32 lists_with_ready = 0;
     std::map<u32, std::pair<u32, u32>> ready_during_lists;
     std::map<u32, u32> list_submitters;  // thread id -> lists it sent
+    // where in the game the main thread sends command lists and waits for the GPU (guest stacks)
+    std::map<std::string, u32> list_stacks, wait_stacks;
 };
 PerfWindow perf;
 PerfClock::time_point g_list_done{};  // when the last command list was done (none: epoch)
@@ -83,6 +85,9 @@ void OnGpuCommand(u32 id, s64 ns) {
         const auto process = kernel.GetCurrentProcess();
         if (current) {
             ++perf.list_submitters[current->thread_id];
+            if (current->thread_id == 1) {
+                ++perf.list_stacks[Profiler::GuestStack(8)];
+            }
         }
         bool any = false;
         for (const auto& thread : kernel.GetCurrentThreadManager().GetThreadList()) {
@@ -165,6 +170,20 @@ void PerfReport(PerfClock::time_point now, float seconds) {
              "{:.0f}% of them ({})",
              submitters.empty() ? "nobody" : submitters,
              perf.gsp_n[1] ? 100.0 * perf.lists_with_ready / perf.gsp_n[1] : 0.0, ready.empty() ? "none" : ready);
+    const auto top_stacks = [](const std::map<std::string, u32>& stacks) {
+        std::vector<std::pair<u32, std::string>> v;
+        for (const auto& [k, n] : stacks) {
+            v.emplace_back(n, k);
+        }
+        std::sort(v.begin(), v.end(), std::greater<>());
+        std::string out;
+        for (std::size_t i = 0; i < v.size() && i < 3; ++i) {
+            out += fmt::format("{}x{}: {}", i ? " | " : "", v[i].first, v[i].second.empty() ? "?" : v[i].second);
+        }
+        return out;
+    };
+    LOG_INFO(Core_ARM11, "perf: the main thread sends command lists from {}", top_stacks(perf.list_stacks));
+    LOG_INFO(Core_ARM11, "perf: the main thread waits for the GPU at {}", top_stacks(perf.wait_stacks));
     if (Fastmem::Enabled()) {
         const auto fm = Fastmem::TakeStats();
         LOG_INFO(Core_ARM11,
@@ -611,6 +630,10 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
         const auto t0 = PerfClock::now();
         if (gpu_wait) {
             ++perf.gsp_waits;
+            const auto* waiter = system.Kernel().GetCurrentThreadManager().GetCurrentThread();
+            if (waiter && waiter->thread_id == 1) {
+                ++perf.wait_stacks[fmt::format("{} (lr {:08X})", Profiler::GuestStack(8), ctx->r[14])];
+            }
             if (g_list_done != PerfClock::time_point{}) {
                 const s64 slack = Ns(t0 - g_list_done);
                 perf.slack_ns += slack;
