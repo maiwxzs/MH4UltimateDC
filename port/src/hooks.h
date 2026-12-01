@@ -69,14 +69,6 @@ void ToggleQuestMap();
 /// "" when it switched. Call it on the emulation thread.
 std::string PressQuestMapKey();
 
-/// mh4u.ini's layout_probe: whether F9 and F10 run LayoutProbeKey.
-bool LayoutProbeOn();
-
-/// The layout probe's keys: next_object (F9) picks the next layout object the top screen drew,
-/// otherwise (F10) the picked one goes hidden, shrunk or left as it is. Logs and returns a
-/// short line for the screen. Safe from any thread.
-std::string LayoutProbeKey(bool next_object);
-
 /// What the quest's small touch panels had the last time they ran: whether a quest's panels
 /// have run since the game started, whether that quest is still on, the map panel's slot (-1:
 /// none the map view can show, so the corner keeps the whole touch screen) and the target

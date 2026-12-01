@@ -13,7 +13,6 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
-#include <mutex>
 #include <sstream>
 #include <string_view>
 #include <vector>
@@ -140,7 +139,6 @@ struct Options {
                                   // part of slot n all the time (to check the drawing)
     bool hud_edges = true;  // hud_edges / MH4U_HUD_EDGES: with wide_render, HUD to the edges
     u32 trace_layout = 0;   // trace_layout / MH4U_TRACE_LAYOUT: log HUD objects every n frames
-    bool layout_probe = false; // layout_probe / MH4U_LAYOUT_PROBE: F9 picks a menu, F10 hides or shrinks it
     float trace_perf = 0.0f;  // trace_perf: every n seconds, where the emulation thread's time went
     float trace_profile = 0.0f;  // trace_profile: every n seconds, the sampling profiler's report
     float gather_speed = 1.0f;  // gather_speed / MH4U_GATHER_SPEED: carving and gathering's
@@ -335,8 +333,6 @@ void Set(Options& o, const std::string& key, const std::string& value) {
         o.trace_actions = IsOn(value);
     } else if (key == "trace_hp") {
         o.trace_hp = IsOn(value);
-    } else if (key == "layout_probe") {
-        o.layout_probe = IsOn(value);
     } else if (key == "trace_layout") {
         o.trace_layout = static_cast<u32>(std::max(0L, std::strtol(value.c_str(), nullptr, 10)));
     } else if (key == "trace_frames") {
@@ -403,7 +399,6 @@ Options LoadOptions(std::vector<std::string>& log) {
         {"MH4U_RENDER_FLAGS_SET", "render_flags_set"},
         {"MH4U_RENDER_FLAGS_CLEAR", "render_flags_clear"},
         {"MH4U_TRACE_LAYOUT", "trace_layout"},
-        {"MH4U_LAYOUT_PROBE", "layout_probe"},
         {"MH4U_TRACE_ACTIONS", "trace_actions"},
         {"MH4U_TRACE_HP", "trace_hp"},
         {"MH4U_GATHER_SPEED", "gather_speed"},
@@ -729,33 +724,6 @@ constexpr u32 HUD_RIGHT[] = {
 bool WatchingQuestMap();                       // the quest's touch panels (below)
 void NoteTouchScreenObject(float x, float y);
 
-// ── The layout probe (layout_probe): to tell which layout object is which menu, F9 picks the
-// next object the top screen drew, F10 hides it (its colour's alpha 0), shrinks it (the w of its
-// translation, (x, y, z, 1) -> (x, y, z, 1 / PROBE_SCALE): a test of whether the layout shader
-// divides by it) or leaves it be. Each press is logged with the object's hash.
-constexpr float PROBE_SCALE = 0.75f;
-std::mutex probe_mutex;
-std::vector<u32> probe_drawn, probe_drawing; // the hashes of the last whole frame, of this one
-u64 probe_frame = 0;
-std::atomic<u32> probe_target{0};
-std::atomic<int> probe_mode{1}; // 0 left, 1 hidden, 2 shrunk
-
-void ProbeNote(u32 hash) {
-    std::scoped_lock lock{probe_mutex};
-    if (probe_frame != frames) {
-        probe_drawn.swap(probe_drawing);
-        probe_drawing.clear();
-        probe_frame = frames;
-    }
-    if (std::find(probe_drawing.begin(), probe_drawing.end(), hash) == probe_drawing.end()) {
-        probe_drawing.push_back(hash);
-    }
-}
-
-const char* ProbeModeName(int mode) {
-    return mode == 1 ? "hidden" : mode == 2 ? "shrunk" : "left as it is";
-}
-
 /// 0x00ae65a4(object, cDraw): uploads a layout object's translation and colour.
 void LayoutObjectConstants(RCtx* ctx, RFunc original) {
     const u32 object = ctx->r[0];
@@ -763,7 +731,7 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
     original(ctx);
     const u32 rows = options.hud_edges ? WideRows() : 0;
     const bool trace = options.trace_layout && frames % options.trace_layout == 0;
-    if (!rows && !trace && !WatchingQuestMap() && !options.layout_probe) {
+    if (!rows && !trace && !WatchingQuestMap()) {
         return;
     }
     const u32 constants = rd32(ctx, draw + CDRAW_OBJECT_CONSTANTS);
@@ -775,17 +743,6 @@ void LayoutObjectConstants(RCtx* ctx, RFunc original) {
     if (trace) {
         LOG_INFO(Frontend, "layout: frame {} object {:08X} hash {:08X} screen {} at {:.1f}, {:.1f}", frames, object,
                  hash, screen, ReadF32(ctx, constants), ReadF32(ctx, constants + 4));
-    }
-    if (options.layout_probe && screen == 0) {
-        ProbeNote(hash);
-        if (hash == probe_target.load(std::memory_order_relaxed)) {
-            const int mode = probe_mode.load(std::memory_order_relaxed);
-            if (mode == 1) {
-                WriteF32(ctx, constants + 0x1c, 0.0f); // the colour's alpha
-            } else if (mode == 2) {
-                WriteF32(ctx, constants + 0xc, 1.0f / PROBE_SCALE);
-            }
-        }
     }
     if (screen == LAYOUT_TOUCH_SCREEN) {
         NoteTouchScreenObject(ReadF32(ctx, constants), ReadF32(ctx, constants + 4));
@@ -2086,9 +2043,6 @@ std::vector<std::string> Install(const RCodeInfo& info) {
             }
         }
     }
-    if (options.layout_probe) {
-        log.push_back("layout probe: F9 picks the next menu object, F10 hides it, shrinks it or leaves it");
-    }
     if (options.trace_layout) {
         log.push_back(fmt::format("tracing HUD layout objects every {} frames", options.trace_layout));
     }
@@ -2240,44 +2194,6 @@ MapView::State MapViewState() {
 
 } // namespace
 
-bool LayoutProbeOn() {
-    return options.layout_probe;
-}
-
-std::string LayoutProbeKey(bool next_object) {
-    if (!options.layout_probe) {
-        return {};
-    }
-    std::vector<u32> drawn;
-    {
-        std::scoped_lock lock{probe_mutex};
-        drawn = probe_drawn;
-    }
-    u32 target = probe_target.load();
-    int mode = probe_mode.load();
-    if (next_object) {
-        if (drawn.empty()) {
-            return "layout probe: no menu object on the top screen";
-        }
-        auto it = std::find(drawn.begin(), drawn.end(), target);
-        target = (it == drawn.end() || it + 1 == drawn.end()) ? drawn.front() : *(it + 1);
-        probe_target = target;
-        if (mode == 0) {
-            mode = 1;
-            probe_mode = mode;
-        }
-    } else {
-        mode = (mode + 1) % 3;
-        probe_mode = mode;
-    }
-    const auto pos = std::find(drawn.begin(), drawn.end(), target);
-    const std::string text =
-        fmt::format("layout probe: object {} of {}, hash {:08X}, {}", pos == drawn.end() ? 0 : pos - drawn.begin() + 1,
-                    drawn.size(), target, ProbeModeName(mode));
-    LOG_INFO(Frontend, "{}", text);
-    return text;
-}
-
 std::string PressQuestMapKey() {
     if (frames == 0) {
         ToggleQuestMap(); // the hooks don't run, so nothing is known of the quest: the switch, as before
@@ -2343,7 +2259,7 @@ bool SetOption(const std::string& key, const std::string& value) {
         "kick",
         "target", "skip", "skip_panel", "text_skip", "result_skip", "skip_hint", "skip_end", "skip_end_hold", "touch_overlay",
         "touch_big", "quest_overlay", "target_overlay",
-        "hud_edges", "trace_frames", "trace_layout", "layout_probe", "trace_actions", "trace_perf", "gather_speed", "trace_panels", "bloom", "motion_blur",
+        "hud_edges", "trace_frames", "trace_layout", "trace_actions", "trace_perf", "gather_speed", "trace_panels", "bloom", "motion_blur",
         "depth_of_field", "radial_blur", "haze", "trace_filters"};
     if (std::find(std::begin(live), std::end(live), key) == std::end(live)) {
         return false;
