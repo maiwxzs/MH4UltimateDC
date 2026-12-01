@@ -45,6 +45,10 @@ std::string ButtonInputs(const Config& config, const std::string& buttons);
 /// TouchScreenNotice says why for a few seconds. The window's events, on the emulation thread.
 void TouchScreenKey(std::uint32_t now_ms);
 
+/// mh4u.ini's layout_probe: F9 (next_object) and F10 (Port::Hooks::LayoutProbeKey), with the
+/// line it returns shown where TouchScreenNotice's goes.
+void LayoutProbeKey(bool next_object, std::uint32_t now_ms);
+
 /// Why the touch-screen key changed nothing, while that is news; "" otherwise. `now_ms`: the
 /// same clock as TouchScreenKey's (SDL's ticks).
 std::string TouchScreenNotice(std::uint32_t now_ms);

@@ -16,6 +16,7 @@
 #include "input.h"
 #include "input_common/keyboard.h"
 #include "input_common/main.h"
+#include "hooks.h"
 #include "speed.h"
 #include "ui/fps_counter.h"
 #include "ui/hint.h"
@@ -286,6 +287,12 @@ void Window::OnKey(int scancode, bool down, u16 modifiers) {
     if (scancode == fps_counter_key && fps_counter_key != 0) {
         if (down && !is_secondary) {
             Ui::ToggleFpsCounter();
+        }
+        return;
+    }
+    if ((scancode == SDL_SCANCODE_F9 || scancode == SDL_SCANCODE_F10) && Port::Hooks::LayoutProbeOn()) {
+        if (down && !is_secondary) {
+            Ui::LayoutProbeKey(scancode == SDL_SCANCODE_F9, SDL_GetTicks());
         }
         return;
     }

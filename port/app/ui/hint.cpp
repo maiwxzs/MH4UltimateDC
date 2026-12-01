@@ -183,6 +183,11 @@ void TouchScreenKey(std::uint32_t now_ms) {
     touch_notice_at = now_ms;
 }
 
+void LayoutProbeKey(bool next_object, std::uint32_t now_ms) {
+    touch_notice = Port::Hooks::LayoutProbeKey(next_object);
+    touch_notice_at = now_ms;
+}
+
 std::string TouchScreenNotice(std::uint32_t now_ms) {
     return now_ms - touch_notice_at < NOTICE_MS ? touch_notice : std::string();
 }
