@@ -48,6 +48,21 @@ bool EndSkipAgreed();
 /// that haven't asked yet, for the screen.
 std::vector<std::string> EndSkipPending();
 
+// ── The monsters' health for two hunters (hooks.cpp, the party_hp option), agreed by everyone.
+// Each port console tells the room its party_hp (a percent, 0: off) in its clock packets; a
+// quest's large monsters get it only when every port console this one plays with has the same.
+
+/// This console's party_hp (0: off), told to the room from now on.
+void SetPartyHp(u8 percent);
+
+/// The port consoles this one plays with right now, and how many of them tell the same
+/// party_hp as this one (consoles from before this tell none: they differ).
+struct PartyHpVote {
+    u32 peers = 0;
+    u32 agreeing = 0;
+};
+PartyHpVote PartyHpPeers();
+
 /// How far this console's emulated clock has run ahead of a peer's since they began to play
 /// together, from our clock and the peer's last report (emulated ms; the clocks' origins
 /// don't matter, only how they advance).

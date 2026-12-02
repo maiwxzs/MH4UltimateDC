@@ -146,6 +146,8 @@ struct Options {
     bool trace_actions = false;  // trace_actions / MH4U_TRACE_ACTIONS: log the hunters' actions as
                                  // they change (to find carving's and gathering's)
     bool trace_hp = false;  // trace_hp / MH4U_TRACE_HP: log the monsters' health and the hunters
+    u32 party_hp = 0;       // party_hp / MH4U_PARTY_HP: a quest's large monsters' health for two
+                            // hunters, in percent (0 or 100: the game's), when both agree
                             // seen in a quest (for a health scale by the number of hunters)
     NetSync::Mode net_sync = NetSync::Mode::Session;  // net_sync / MH4U_NET_SYNC
     float net_sync_slack = 0;  // net_sync_slack / MH4U_NET_SYNC_SLACK: ms, 0 = the default
@@ -331,6 +333,9 @@ void Set(Options& o, const std::string& key, const std::string& value) {
         o.trace_perf = IsOff(value) ? 0.0f : std::max(0.0f, std::strtof(value.c_str(), nullptr));
     } else if (key == "trace_actions") {
         o.trace_actions = IsOn(value);
+    } else if (key == "party_hp") {
+        const long v = IsOff(value) ? 0 : std::strtol(value.c_str(), nullptr, 10);
+        o.party_hp = v >= 100 || v <= 0 ? 0 : static_cast<u32>(std::clamp(v, 25L, 99L));
     } else if (key == "trace_hp") {
         o.trace_hp = IsOn(value);
     } else if (key == "trace_layout") {
@@ -401,6 +406,7 @@ Options LoadOptions(std::vector<std::string>& log) {
         {"MH4U_TRACE_LAYOUT", "trace_layout"},
         {"MH4U_TRACE_ACTIONS", "trace_actions"},
         {"MH4U_TRACE_HP", "trace_hp"},
+        {"MH4U_PARTY_HP", "party_hp"},
         {"MH4U_GATHER_SPEED", "gather_speed"},
         {"MH4U_NET_SYNC", "net_sync"},
         {"MH4U_NET_SYNC_SLACK", "net_sync_slack"},
@@ -476,6 +482,7 @@ void Frame(RCtx* ctx, RFunc original) {
     WideTransfer(ctx);
     original(ctx);
     ++frames;
+    NetSync::SetPartyHp(static_cast<u8>(options.party_hp));
     UpdateQuestOverlay(ctx);
     if (options.trace_filters) {
         TraceFilters();
@@ -1138,8 +1145,53 @@ u32 HuntersSeen() {
     return n;
 }
 
+// ── party_hp: with two hunters, a quest's large monsters start with party_hp percent of their
+// health (the Gathering Hall gives every quest the health for four). From the trace_hp logs of
+// two PCs in one quest: the hunters are seen before a monster's first damage step, and the
+// monsters' health is kept the same on both PCs by the game (one PC's sent every few seconds),
+// so both must cut it alike: only when the other PC's port tells the same party_hp (NetSync).
+// A monster is cut once, at its first step: its top, and its health to the new top (or less,
+// when the other PC's health has come first). Small monsters (top under PARTY_HP_LARGE) as ever.
+constexpr s32 PARTY_HP_LARGE = 300;
+std::unordered_map<u32, bool> party_hp_seen;  // by uEnemy: cut (or left) already
+double party_hp_quest_at = -1e9;
+
+void PartyHp(RCtx* ctx, u32 enemy, u32 em) {
+    const double now = EmulatedSeconds();
+    if (now - party_hp_quest_at > 30.0) {
+        party_hp_seen.clear();  // a new quest: the old monsters' memory is reused
+    }
+    party_hp_quest_at = now;
+    if (!party_hp_seen.try_emplace(enemy, true).second) {
+        return;
+    }
+    const s32 top = static_cast<s32>(rd32(ctx, em + EM_HP_TOP));
+    const s32 hp = static_cast<s32>(rd32(ctx, em + EM_HP));
+    if (top < PARTY_HP_LARGE || hp <= 0) {
+        return;
+    }
+    const u32 hunters = HuntersSeen();
+    const NetSync::PartyHpVote vote = NetSync::PartyHpPeers();
+    if (hunters != 2 || vote.peers != 1 || vote.agreeing != 1) {
+        LOG_INFO(Frontend, "party hp: monster {:08X} id {} health {} left: {} hunter(s), {} port peer(s), {} with party_hp {}",
+                 enemy, rd8(ctx, em + EM_ID), top, hunters, vote.peers, vote.agreeing, options.party_hp);
+        return;
+    }
+    const s32 cut = std::max<s32>(1, static_cast<s32>(std::lround(top * (options.party_hp / 100.0))));
+    wr32(ctx, em + EM_HP_TOP, static_cast<u32>(cut));
+    wr32(ctx, em + EM_HP, static_cast<u32>(hp >= top ? cut : std::min(hp, cut)));
+    LOG_INFO(Frontend, "party hp: monster {:08X} id {} health {} -> {} ({}%), 2 hunters", enemy,
+             rd8(ctx, em + EM_ID), top, cut, options.party_hp);
+}
+
 void EnemyDamageStep(RCtx* ctx, RFunc original) {
     const u32 enemy = ctx->r[0];
+    if (options.party_hp && enemy != 0) {
+        // before the step: the health it takes the damage from is the cut one
+        if (const u32 em = rd32(ctx, enemy + ENEMY_WORK)) {
+            PartyHp(ctx, enemy, em);
+        }
+    }
     original(ctx);
     if (!options.trace_hp || enemy == 0) {
         return;
@@ -1189,7 +1241,7 @@ void EnemyDamageStep(RCtx* ctx, RFunc original) {
 
 void CharMove(RCtx* ctx, RFunc original) {
     const u32 chr = ctx->r[0];
-    if (options.trace_hp && chr != 0 && IsHunter(ctx, chr)) {
+    if ((options.trace_hp || options.party_hp) && chr != 0 && IsHunter(ctx, chr)) {
         hunters_seen[chr] = frames;
     }
     const bool hasten = options.gather_speed > 1.001f && chr != 0 && IsHunter(ctx, chr);
@@ -1930,6 +1982,7 @@ std::vector<std::string> Install(const RCodeInfo& info) {
     frames = 0;
     traced_monsters.clear();
     hunters_seen.clear();
+    party_hp_seen.clear();
     traced_quest_at = -1e9;
     owner_regions.clear();
     quest_start_held = 0;
@@ -2042,6 +2095,11 @@ std::vector<std::string> Install(const RCodeInfo& info) {
                                           target.height * 100, target.x * 100, target.y * 100));
             }
         }
+    }
+    if (options.party_hp) {
+        log.push_back(fmt::format("party hp: with two hunters a quest's large monsters start with {}% of their "
+                                  "health, when the other player's port has the same",
+                                  options.party_hp));
     }
     if (options.trace_layout) {
         log.push_back(fmt::format("tracing HUD layout objects every {} frames", options.trace_layout));
@@ -2259,7 +2317,7 @@ bool SetOption(const std::string& key, const std::string& value) {
         "kick",
         "target", "skip", "skip_panel", "text_skip", "result_skip", "skip_hint", "skip_end", "skip_end_hold", "touch_overlay",
         "touch_big", "quest_overlay", "target_overlay",
-        "hud_edges", "trace_frames", "trace_layout", "trace_actions", "trace_perf", "gather_speed", "trace_panels", "bloom", "motion_blur",
+        "hud_edges", "trace_frames", "trace_layout", "trace_actions", "trace_perf", "gather_speed", "party_hp", "trace_panels", "bloom", "motion_blur",
         "depth_of_field", "radial_blur", "haze", "trace_filters"};
     if (std::find(std::begin(live), std::end(live), key) == std::end(live)) {
         return false;

@@ -736,6 +736,18 @@ void Menu::DrawGameplay() {
             }
             EndRow(R::GameplayGatherSpeed);
         }
+        if (BeginRow(R::GameplayPartyHp)) {
+            // a quest's large monsters' health with two hunters (port/src/hooks.cpp, party_hp)
+            std::string hp = Lower(Game("party_hp"));
+            if (hp.empty() || IsOff(hp) || hp == "0") {
+                hp = "100";
+            }
+            if (ChooseValue("##party_hp", hp, {"100", "85", "70", "60", "50"},
+                            {"100% (as it comes)", "85%", "70%", "60%", "50%"})) {
+                SetGame("party_hp", hp);
+            }
+            EndRow(R::GameplayPartyHp);
+        }
         EndSettings();
     }
 

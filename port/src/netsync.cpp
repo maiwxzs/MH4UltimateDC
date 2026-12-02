@@ -40,7 +40,8 @@ using Network::WifiPacket;
 
 constexpr auto kPacketType = static_cast<WifiPacket::PacketType>(0x4d); // no 3DS frame's type
 constexpr u32 kMagic = 0x434e5953;     // "SYNC"
-constexpr u32 kVersion = 2;         // 2: the end-skip vote in the flags byte (1: no flags)
+constexpr u32 kVersion = 3;         // 3: party_hp in the last byte; 2: the end-skip vote in the
+                                    // flags byte (1: no flags)
 constexpr u8 kFlagEndSkip = 0x01;   // flags: this console's player asks to end the wait after a quest
 constexpr double kSendEveryS = 0.05;   // how often a console tells its clock
 constexpr double kSessionMs = 3000.0;  // game data from a peer within this much of our emulated
@@ -66,6 +67,7 @@ struct Peer {
     bool syncing = false;
     u32 version = 0;            // of its reports: 1 can't vote on the end skip
     bool end_skip = false;      // its player asks to end the wait after a quest
+    u8 party_hp = 0;            // its party_hp (version 3; 0: off or can't tell)
     Lead lead;
 };
 
@@ -80,6 +82,7 @@ struct State {
     Clock::time_point last_send{};
     bool end_skip = false;  // this console's player asks to end the wait after a quest
     Clock::time_point end_skip_until{};  // ... or did, until then (kVoteLingerS)
+    u8 party_hp = 0;                     // this console's party_hp
 };
 
 State& GetState() {
@@ -121,6 +124,7 @@ void OnWifiPacket(const WifiPacket& packet) {
         peer.reported = true;
         peer.version = version;
         peer.end_skip = (flags & kFlagEndSkip) != 0;
+        peer.party_hp = version >= 3 ? packet.data[23] : 0;
     } else if (packet.type == WifiPacket::PacketType::Data) {
         std::scoped_lock lock{state.mutex};
         if (packet.destination_address == state.self) {
@@ -130,8 +134,8 @@ void OnWifiPacket(const WifiPacket& packet) {
 }
 
 /// Packet: magic, version (u32 each), the emulated clock in ms (f64), the MAC of the peer this
-/// console is waiting for (zeros: none), the flags byte (kFlagEndSkip), a byte of padding.
-void SendClock(Network::RoomMember& member, double own_ms, const MacAddress& waiting_for, u8 flags) {
+/// console is waiting for (zeros: none), the flags byte (kFlagEndSkip), party_hp (version 3).
+void SendClock(Network::RoomMember& member, double own_ms, const MacAddress& waiting_for, u8 flags, u8 party_hp) {
     WifiPacket packet{};
     packet.type = kPacketType;
     packet.channel = 0;
@@ -143,6 +147,7 @@ void SendClock(Network::RoomMember& member, double own_ms, const MacAddress& wai
     std::memcpy(packet.data.data() + 8, &own_ms, 8);
     std::memcpy(packet.data.data() + 16, waiting_for.data(), waiting_for.size());
     packet.data[22] = flags;
+    packet.data[23] = party_hp;
     member.SendWifiPacket(packet);
 }
 
@@ -212,11 +217,13 @@ void BeforeRunLoop(Core::System& system) {
     const auto send = [&](Clock::time_point now, const MacAddress& waiting_for) {
         if (now - state.last_send >= std::chrono::duration<double>(kSendEveryS)) {
             bool end_skip = false;
+            u8 party_hp = 0;
             {
                 std::scoped_lock lock{state.mutex};
                 end_skip = state.end_skip || now < state.end_skip_until;
+                party_hp = state.party_hp;
             }
-            SendClock(*member, own_ms(), waiting_for, end_skip ? kFlagEndSkip : 0);
+            SendClock(*member, own_ms(), waiting_for, end_skip ? kFlagEndSkip : 0, party_hp);
             state.last_send = now;
         }
     };
@@ -270,6 +277,25 @@ void SetEndSkipVote(bool vote) {
     state.end_skip = vote;
 }
 
+void SetPartyHp(u8 percent) {
+    auto& state = GetState();
+    std::scoped_lock lock{state.mutex};
+    state.party_hp = percent;
+}
+
+PartyHpVote PartyHpPeers() {
+    auto& state = GetState();
+    std::scoped_lock lock{state.mutex};
+    PartyHpVote vote;
+    for (const auto& [mac, peer] : state.peers) {
+        if (peer.syncing) {
+            ++vote.peers;
+            vote.agreeing += peer.version >= 3 && peer.party_hp == state.party_hp;
+        }
+    }
+    return vote;
+}
+
 bool EndSkipAgreed() {
     auto& state = GetState();
     std::scoped_lock lock{state.mutex};
@@ -319,6 +345,7 @@ void Install(Core::System& system, Mode mode, double slack_ms, std::vector<std::
         state.peers.clear();
         state.end_skip = false;
         state.end_skip_until = {};
+        // (party_hp stays: the hooks set it, maybe before this)
     }
     if (mode == Mode::Off) {
         system.SetRunLoopHook(nullptr);

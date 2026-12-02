@@ -178,6 +178,7 @@ enum class RowId : int {
     GameplayTarget,
     GameplayTextSkip,
     GameplayGatherSpeed,
+    GameplayPartyHp,
     GameplayResultSkip,
     GameplaySkip,
     GameplaySkipEnd,
